@@ -121,3 +121,17 @@ def test_compliance_preview_reports_columns():
                      "response": "Bidder's Remarks", "ref": "Sr. No."}]
     assert pairs == [{"requirement": "The solution shall support SNMP v1/v2c/v3", "status": "Y",
                       "response": "Supported out of the box", "reference": "Tech!R2 1"}]
+
+
+def test_compliance_sheet_skips_number_columns_and_accepts_remarks_only():
+    rows = [("S", "S!R1", ["Sl. No.", "Clause No.", "Technical Specification", "Compliance (Yes/No)", "Remarks"]),
+            ("S", "S!R2", ["1", "4.2", "The NMS shall discover devices using SNMP and ICMP", "Yes", "Auto discovery"])]
+    pairs, cols = parse_compliance(rows)
+    assert cols[0]["requirement"] == "Technical Specification" and cols[0]["ref"] == "Sl. No."
+    assert pairs[0]["requirement"].startswith("The NMS shall") and pairs[0]["status"] == "Yes"
+    rows = [("S", "S!R1", ["Clause", "Description of Requirement", "Bidder's Response"]),
+            ("S", "S!R2", ["7.1", "Dashboards shall be role based", "Complied. Role based dashboards are available."])]
+    pairs, cols = parse_compliance(rows)
+    assert cols[0]["requirement"] == "Description of Requirement" and cols[0]["status"] == ""
+    assert pairs == [{"requirement": "Dashboards shall be role based", "status": "Complied",
+                      "response": "Complied. Role based dashboards are available.", "reference": "S!R2 7.1"}]

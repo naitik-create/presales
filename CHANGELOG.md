@@ -123,6 +123,11 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
   for Sources, Approvals and Sizing rules.
 
 ### Fixed
+- Submitted RFP repository: compliance sheets with a "Clause No." column before the specification column were read
+  as 0 answers (the clause number was taken as the requirement). Number-like columns are now skipped, the most
+  specific heading wins, and sheets with only a remarks column are read (status taken from "Complied..." etc.).
+- Submitted RFP repository: Save is disabled while saving (repeated clicks created duplicate entries), entries with 0
+  answers are flagged, and the garbled "Â·" in the entry title is fixed.
 - Dropdowns and fields now respect a set width instead of always stretching to full width.
 - Usage "This month" started a day early in time zones east of UTC.
 

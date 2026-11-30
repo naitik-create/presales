@@ -84,14 +84,17 @@ function Submitted() {
   const [error, setError] = useState("");
   const [check, setCheck] = useState<any | null>(null);
   const [saved, setSaved] = useState("");
+  const [saving, setSaving] = useState(false);
   async function upload(form: FormData, another: boolean, el: HTMLFormElement) {
-    setError("");
+    if (saving) return;  // one save at a time: repeated clicks made duplicate entries
+    setError(""); setSaved(""); setSaving(true);
     try {
       const r = await api.upload("/knowledge/submitted", form);
       reload(); setCheck(null);
       if (another) { el.reset(); setSaved(`Saved ${r.customer}: ${r.pairs} answers. Add the next one.`); }
       else { setOpen(false); setSaved(""); }
     } catch (e) { setError((e as Error).message); }
+    finally { setSaving(false); }
   }
   async function preview(f: File | undefined) {
     setCheck(null);
@@ -110,7 +113,8 @@ function Submitted() {
           {(data || []).map((r) => (
             <tr key={r.id}>
               <td className="font-semibold">{r.customer}<div className="text-sm text-muted">{r.title}</div></td><td>{r.industry}</td>
-              <td>{fmtDate(r.submitted_on)}</td><td>{r.product_version}</td><td>{r.pairs}</td>
+              <td>{fmtDate(r.submitted_on)}</td><td>{r.product_version}</td>
+              <td>{r.pairs || <Badge tone="warning">0, sheet not read: delete and add again</Badge>}</td>
               <td>{r.held_back_for_testing ? <Badge tone="warning">Held back</Badge> : ""}
                 {can("submitted.manage") && <Button variant="ghost" className="ml-2" onClick={() => api.patch(`/knowledge/submitted/${r.id}?held_back_for_testing=${!r.held_back_for_testing}`).then(reload)}>
                   {r.held_back_for_testing ? "Release" : "Hold back"}</Button>}</td>
@@ -119,7 +123,7 @@ function Submitted() {
           ))}
         </Table>
       )}
-      <Modal open={open} title="Add past RFP" onClose={() => { setOpen(false); setCheck(null); setSaved(""); }}>
+      <Modal open={open} title="Add past RFP" onClose={() => { if (!saving) { setOpen(false); setCheck(null); setSaved(""); setError(""); } }}>
         <form className="flex flex-col gap-4" onSubmit={(e) => {
           e.preventDefault();
           const another = (e.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "another";
@@ -149,11 +153,12 @@ function Submitted() {
             : <Alert tone="warning">No pairs found. The sheet needs a header row with a requirement / specification column and a compliance column.</Alert>)}
           <Field label="RFP and response documents"><input type="file" name="documents" multiple /></Field>
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="held_back_for_testing" value="true" /> Hold back for testing (not used for answers)</label>
-          <div className="flex gap-2"><Button variant="primary" type="submit" value="close">Save</Button>
-            <Button type="submit" value="another">Save and add another</Button></div>
+          <div className="flex items-center gap-2"><Button variant="primary" type="submit" value="close" loading={saving}>Save</Button>
+            <Button type="submit" value="another" disabled={saving}>Save and add another</Button>
+            {saving && <span className="text-sm text-muted">Saving and indexing the answers. A large sheet takes a minute.</span>}</div>
         </form>
       </Modal>
-      <Modal open={!!view} title={detail.data ? `${detail.data.customer} Â· ${fmtDate(detail.data.submitted_on)}` : "Submitted RFP"} onClose={() => setView(null)} wide>
+      <Modal open={!!view} title={detail.data ? `${detail.data.customer} · ${fmtDate(detail.data.submitted_on)}` : "Submitted RFP"} onClose={() => setView(null)} wide>
         {detail.data && (
           <div className="flex flex-col gap-4">
             <div className="flex flex-wrap gap-2">{detail.data.files.map((f: any) => (

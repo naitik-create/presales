@@ -1,15 +1,33 @@
 """Read a submitted compliance sheet (XLSX/XLS/CSV, or a Word table) into requirement-response pairs (§6.4)."""
+import re
+
 from app.parsing.extract import extract
 
-REQ_HEADERS = ("requirement", "specification", "description", "clause", "technical spec", "feature", "parameter")
-STATUS_HEADERS = ("compliance", "complied", "status", "compliant", "yes/no", "y/n")
-RESP_HEADERS = ("remark", "response", "comment", "explanation", "bidder", "vendor response", "justification")
-REF_HEADERS = ("s.no", "sr", "sl", "no.", "ref", "clause no", "id", "#")
+# Most specific words first: a "Technical Specification" column wins over a "Clause" or "Description" one.
+REQ_HEADERS = ("requirement", "specification", "technical spec", "description", "feature", "parameter", "clause")
+STATUS_HEADERS = ("compliance", "complied", "compliant", "yes/no", "y/n", "status")
+RESP_HEADERS = ("remark", "response", "comment", "explanation", "justification", "bidder", "vendor response")
+REF_HEADERS = ("s.no", "sr", "sl", "no.", "ref", "clause no", "id", "#", "clause")
+# Number-like columns ("Clause No.", "Sr. No.", "Page") are never the requirement text.
+NUMBER_COL = re.compile(r"(\bno\b\.?|\bnumber\b|\bnum\b|#|\bsr\b|\bsl\b|\bs\.\s*no|\bpage\b|\bsection\b|\bref\b)")
 
 
-def _find(headers: list[str], names: tuple[str, ...], exclude: set[int]) -> int | None:
-    for i, h in enumerate(headers):
-        if i not in exclude and any(n in h for n in names):
+# How an answer starts when the sheet has no separate compliance column: "Complied. ..." -> "Complied".
+STATUS_WORDS = re.compile(r"^\s*(fully complied|partially complied|not complied|complied|compliant|non[- ]compliant|"
+                          r"partially|yes|no)\b", re.I)
+
+
+def _status_from(response: str) -> str:
+    m = STATUS_WORDS.match(response)
+    return m.group(1).capitalize() if m else ""
+
+
+def _find(headers: list[str], names: tuple[str, ...], exclude: set[int], skip_numbers: bool = False) -> int | None:
+    """The column whose heading holds the earliest name in `names` (names are in order of preference)."""
+    for n in names:
+        for i, h in enumerate(headers):
+            if i in exclude or n not in h or (skip_numbers and NUMBER_COL.search(h)):
+                continue
             return i
     return None
 
@@ -27,11 +45,12 @@ def parse_rows(rows: list[tuple[str, str, list[str]]]) -> tuple[list[dict], list
         cells = [c.strip() for c in raw]
         lower = [c.lower() for c in cells]
         if cols is None:
-            req = _find(lower, REQ_HEADERS, set())
+            req = _find(lower, REQ_HEADERS, set(), skip_numbers=True)
             st = _find(lower, STATUS_HEADERS, {req} if req is not None else set())
-            if req is not None and st is not None:
-                used = {req, st}
-                resp = _find(lower, RESP_HEADERS, used)
+            resp = _find(lower, RESP_HEADERS, {i for i in (req, st) if i is not None})
+            # A sheet with only a remarks column (no Y/N column) still gives usable answers.
+            if req is not None and (st is not None or resp is not None):
+                used = {i for i in (req, st) if i is not None}
                 ref_i = _find(lower, REF_HEADERS, used | ({resp} if resp is not None else set()))
                 cols = {"req": req, "status": st, "resp": resp, "ref": ref_i}
                 found.append({"sheet": sheet, **{k: (cells[i] if i is not None else "") for k, i in
@@ -45,7 +64,8 @@ def parse_rows(rows: list[tuple[str, str, list[str]]]) -> tuple[list[dict], list
         requirement = cell("req")
         if len(requirement) < 8:
             continue
-        pairs.append({"requirement": requirement, "status": cell("status"), "response": cell("resp"),
+        status = cell("status") if cols["status"] is not None else _status_from(cell("resp"))
+        pairs.append({"requirement": requirement, "status": status, "response": cell("resp"),
                       "reference": f"{ref} {cell('ref')}".strip()})
     return pairs, found
 
