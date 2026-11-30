@@ -16,7 +16,7 @@ from app.models.knowledge import KnowledgeSection, SizingRule
 from app.models.rfp import RFPAgentRun, RFPComplianceResponse, RFPDocument, RFPRequirement, RFPWorkspace
 from app.modules.ask.sizing import apply_rules, required_inputs
 from app.modules.rfp import agents as A
-from app.modules.rfp import bidpack, hwsizing
+from app.modules.rfp import bidpack, hwsizing, smartscan
 from app.common.text import normalise
 from app.parsing.extract import extract
 
@@ -81,6 +81,84 @@ def extract_requirements(db: Session, ws: RFPWorkspace, docs: list[RFPDocument],
     return reqs
 
 
+MIN_RULE_REQUIREMENTS = 5  # fewer found by rules (a scanned or unusual RFP): fall back to AI extraction
+
+
+def rule_requirements(docs: list[RFPDocument]) -> list[dict]:
+    """Requirements found by rules (table rows, shall / must sentences). No AI."""
+    found: list[dict] = []
+    for d in docs:
+        found += smartscan.find_requirements(d.extracted or [], d.name)
+    return found
+
+
+def find_requirements(db: Session, ws: RFPWorkspace, docs: list[RFPDocument], ctx: JobContext, job: Job) -> tuple[list[dict], str]:
+    found = rule_requirements(docs)
+    if len(found) >= MIN_RULE_REQUIREMENTS:
+        return found, "rules"
+    return extract_requirements(db, ws, docs, ctx, job), "ai"
+
+
+def _past_match(db: Session, text: str) -> tuple[str, dict | None]:
+    """The closest past submitted answer (local search model, no AI) and how close it is."""
+    past = retrieval.search_submitted(db, text, top_k=3)
+    best, level, best_key = None, "none", (-1, -1.0)
+    rank = {"none": 0, "probable": 1, "match": 2}
+    for p in past:
+        ratio = smartscan.text_ratio(text, p.requirement)
+        lv = smartscan.match_level(p.score, ratio)
+        key = (rank[lv], max(p.score, ratio))
+        if key > best_key:
+            best_key, level = key, lv
+            best = {"id": p.id, "pair_id": p.pair_id, "customer": p.customer, "submitted_on": p.submitted_on,
+                    "product_version": p.product_version, "requirement": p.requirement, "status": p.status,
+                    "response": p.response, "score": p.score, "ratio": round(ratio, 4)}
+    return level, best
+
+
+def smart_compliance(db: Session, ws: RFPWorkspace, reqs: list[RFPRequirement], ctx: JobContext | None = None,
+                     start_pct: int = 45, end_pct: int = 80, scopes: dict[int, dict] | None = None) -> dict:
+    """Scope and compliance without AI: keyword scope, then the closest past answer. Returns counts."""
+    counts = {"mine": 0, "not_mine": 0, "unsure": 0, "match": 0, "probable": 0, "none": 0}
+    for i, r in enumerate(reqs):
+        sc = (scopes or {}).get(r.id) or smartscan.scope_of(r.text, r.category)
+        level, past = ("none", None)
+        if sc["scope"] != "not_mine":
+            level, past = _past_match(db, r.text)
+            if sc["scope"] == "unsure" and level != "none":
+                sc = {**sc, "scope": "mine", "reason": f"answered in a past bid ({past['customer']})"}
+        counts[sc["scope"]] += 1
+        if sc["scope"] != "not_mine":
+            counts[level] += 1
+        _upsert_response(db, r, smartscan.answer_from_match(level, past, sc))
+        if ctx and (i % 25 == 0 or i == len(reqs) - 1):
+            db.commit()
+            ctx.progress(start_pct + int((end_pct - start_pct) * (i + 1) / max(1, len(reqs))),
+                         f"Scope and past-answer matching: {i + 1} of {len(reqs)}")
+    db.commit()
+    return counts
+
+
+def scope_rows(db: Session, wid: int) -> list[tuple[str, str, str, dict]]:
+    rows = db.execute(select(RFPRequirement, RFPComplianceResponse)
+                      .outerjoin(RFPComplianceResponse, RFPComplianceResponse.requirement_id == RFPRequirement.id)
+                      .where(RFPRequirement.workspace_id == wid, RFPRequirement.active.is_(True))
+                      .order_by(RFPRequirement.id)).all()
+    out = []
+    for r, c in rows:
+        d = (c.origin_detail if c else None) or {}
+        sc = {"scope": d.get("scope") or "unsure", "product": d.get("product", ""), "module": d.get("module", ""),
+              "reason": d.get("scope_reason", "")}
+        out.append((r.number, f"{r.source_file} {r.source_ref}".strip(), r.text, sc))
+    return out
+
+
+def store_scope(db: Session, ws: RFPWorkspace, job_id: int | None) -> None:
+    """The Scope step built by code from the keyword scope (no AI)."""
+    db.add(RFPAgentRun(workspace_id=ws.id, agent_key="scope", revision=ws.revision,
+                       output=smartscan.scope_matrix(scope_rows(db, ws.id)), job_id=job_id))
+
+
 def _evidence_for(db: Session, req: RFPRequirement, prefix: str):
     allowed = set(db.scalars(select(KnowledgeSection.key)))
     hits = retrieval.search(db, req.text, allowed, sections=RFP_SECTIONS, top_k=5, id_prefix=f"{prefix}S")
@@ -138,6 +216,10 @@ def _upsert_response(db: Session, r: RFPRequirement, values: dict) -> None:
         db.add(resp)
     elif resp.approved:
         return  # never overwrite an approved answer
+    old = resp.origin_detail or {}
+    if "origin_detail" in values and "scope" in old and "scope" not in (values["origin_detail"] or {}):
+        values = {**values, "origin_detail": {**(values["origin_detail"] or {}),
+                                              **{k: old[k] for k in ("scope", "scope_reason", "module", "product") if k in old}}}
     for k, v in values.items():
         setattr(resp, k, v)
 
@@ -149,6 +231,15 @@ def full_text(db: Session, ws: RFPWorkspace) -> list[str]:
     if len(text) <= DOC_AGENT_LIMIT:
         return [text]
     return [f'<document name="{n}">\n{t}\n</document>' for n, t in windows(list(docs))]
+
+
+KEY_PASSAGE_AGENTS = {"analysis"}  # read the key passages, not the whole RFP
+
+
+def key_text(db: Session, ws: RFPWorkspace) -> str:
+    docs = db.scalars(select(RFPDocument).where(RFPDocument.workspace_id == ws.id, RFPDocument.role.in_(["rfp", "corrigendum"]))
+                      .order_by(RFPDocument.id)).all()
+    return smartscan.key_passages([(d.name, _lines(d)) for d in docs])
 
 
 def compliance_digest(db: Session, ws: RFPWorkspace) -> str:
@@ -264,12 +355,12 @@ def past_prebid_material(db: Session) -> str:
 
 
 def run_doc_agent(db: Session, ws: RFPWorkspace, key: str, job: Job) -> dict:
-    if key == "scope":
-        return run_scope(db, ws, job)
+    if key == "scope":  # built from the keyword scope of each requirement, no AI (run_scope is the AI version)
+        return smartscan.scope_matrix(scope_rows(db, ws.id))
     if key == "considerations":
         return run_considerations(db, ws, job)
     agent_key, schema, system, uses_kb = A.DOC_AGENTS[key]
-    parts = full_text(db, ws)
+    parts = [key_text(db, ws)] if key in KEY_PASSAGE_AGENTS else full_text(db, ws)
     extra = ""
     if key in ("risk", "synopsis", "pqtq", "prebid", "boq"):
         extra += f"\n<compliance_answers>\n{compliance_digest(db, ws)}\n</compliance_answers>"
@@ -336,7 +427,7 @@ def process(db: Session, job: Job, ctx: JobContext) -> dict:
     ws.status = "Processing"
     db.commit()
     docs = extract_documents(db, ws, ctx)
-    found = extract_requirements(db, ws, docs, ctx, job)
+    found, method = find_requirements(db, ws, docs, ctx, job)
     db.execute(delete(RFPRequirement).where(RFPRequirement.workspace_id == ws.id, RFPRequirement.revision == ws.revision))
     new = []
     for i, r in enumerate(found, start=1):
@@ -347,20 +438,22 @@ def process(db: Session, job: Job, ctx: JobContext) -> dict:
     db.flush()
     embed_requirements(db, new)
     db.commit()
-    ctx.progress(42, f"{len(new)} requirements identified")
-    run_compliance(db, ws, new, ctx, job)
+    ctx.progress(42, f"{len(new)} requirements identified ({'by rules' if method == 'rules' else 'by AI'})")
+    counts = smart_compliance(db, ws, new, ctx)  # scope and past answers: no AI
+    store_scope(db, ws, job.id)
     from app.modules.rfp import stages
     stages.reset_state(db, ws.id)  # fresh analysis: every review step starts again
-    for i, key in enumerate(FULL_RUN):
-        ctx.progress(85 + int(i * 1.5), f"Running {A.DOC_AGENT_LABELS[key]}")
-        store_agent_run(db, ws, key, run_doc_agent(db, ws, key, job), job)
-        db.commit()
+    # Only the synopsis runs now, on the key passages. Other steps are generated on demand from the Bid workflow.
+    ctx.progress(85, f"Running {A.DOC_AGENT_LABELS['analysis']} on the key passages")
+    store_agent_run(db, ws, "analysis", run_doc_agent(db, ws, "analysis", job), job)
     ws.status = "Awaiting Review"
     db.commit()
     if job.created_by:
         notify(db, job.created_by, "rfp_done", f"RFP analysis ready: {ws.name}",
-               f"{len(new)} requirements. Estimated cost {workspace_cost(db, ws.id):.2f}.", f"/rfp/{ws.id}")
-    return {"requirements": len(new)}
+               f"{len(new)} requirements, {counts['mine']} in Motadata scope ({counts['match']} matched past answers, "
+               f"{counts['probable']} probable, {counts['none']} to answer), {counts['unsure']} unsure. "
+               f"Estimated cost {workspace_cost(db, ws.id):.2f}.", f"/rfp/{ws.id}")
+    return {"requirements": len(new), "method": method, **counts}
 
 
 @handler("rfp.agent")
@@ -398,7 +491,7 @@ def corrigendum(db: Session, job: Job, ctx: JobContext) -> dict:
     for r in existing:
         r.change = ""
     if mode == "revised":
-        found = extract_requirements(db, ws, docs, ctx, job)
+        found, _method = find_requirements(db, ws, docs, ctx, job)
         unmatched = {r.id: r for r in existing}
         for f in found:
             nf = normalise(f["text"])
@@ -449,10 +542,10 @@ def corrigendum(db: Session, job: Job, ctx: JobContext) -> dict:
             resp.approved = False  # the requirement changed, so its answer needs review again
     embed_requirements(db, changed_reqs)
     db.commit()
-    run_compliance(db, ws, changed_reqs, ctx, job, 50, 85)
-    for key in ("analysis", "scope", "risk", "synopsis", "prebid", "considerations"):
-        store_agent_run(db, ws, key, run_doc_agent(db, ws, key, job), job)
-        db.commit()
+    smart_compliance(db, ws, changed_reqs, ctx, 50, 80)
+    store_scope(db, ws, job.id)
+    store_agent_run(db, ws, "analysis", run_doc_agent(db, ws, "analysis", job), job)
+    db.commit()
     from app.modules.rfp import stages
     why = f"{'Revised RFP' if mode == 'revised' else 'Corrigendum'} processed (revision {ws.revision})"
     stages.flag(db, ws.id, ["synopsis", "scope", "considerations", "prebid"], why)

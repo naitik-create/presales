@@ -101,7 +101,8 @@ function Documents({ w, reload, run, busy }: any) {
 
 function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
   const { can } = useSession();
-  const [filter, setFilter] = useState({ status: "", change: "", approved: "", q: "" });
+  const [filter, setFilter] = useState({ scope: "mine", match: "", status: "", change: "", approved: "", q: "" });
+  const summary = useApi<any>(`/rfp/workspaces/${wid}/scope-summary`);
   const qs = new URLSearchParams(Object.entries(filter).filter(([, v]) => v) as [string, string][]).toString();
   const { data, loading, reload } = useApi<any[]>(`/rfp/workspaces/${wid}/requirements?${qs}`, [qs]);
   const [sel, setSel] = useState<number[]>([]);
@@ -110,9 +111,25 @@ function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
   const scopeBy: Record<string, any> = Object.fromEntries((agents.data?.scope?.output?.matrix || []).map((m: any) => [m.number, m]));
   const approve = (ids: number[], approved = true) => run(() => api.post(`/rfp/workspaces/${wid}/approve`, { requirement_ids: ids, approved }), `${ids.length} answer(s) updated`)
     .then(() => { reload(); onChanged?.(); });
+  const move = (ids: number[], scope: "mine" | "not_mine") => run(() => api.post(`/rfp/workspaces/${wid}/scope`, { requirement_ids: ids, scope }),
+    `${ids.length} requirement(s) moved ${scope === "mine" ? "into" : "out of"} Motadata scope`)
+    .then(() => { setSel([]); reload(); summary.reload(); onChanged?.(); });
+  const sm = summary.data;
   return (
     <div className="flex flex-col gap-4">
+      {sm && sm.total > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded border border-border p-3 text-sm">
+          <span><b>{sm.mine}</b> of {sm.total} requirements are in Motadata scope.</span>
+          <Badge tone="success">Matched past answer: {sm.match}</Badge><Badge tone="warning">Probable, check: {sm.probable}</Badge>
+          <Badge tone="neutral">Not found: {sm.none}</Badge>
+          {sm.unsure > 0 && <button className="underline" onClick={() => setFilter({ ...filter, scope: "unsure", match: "" })}>{sm.unsure} unsure, confirm them</button>}
+          <span className="text-muted">No AI was used for these. Select the “Not found” ones and use “Ask AI for selected” only if you want a draft.</span>
+        </div>)}
       <div className="flex flex-wrap items-end gap-3">
+        <Field label="Scope"><Select value={filter.scope} onChange={(e) => setFilter({ ...filter, scope: e.target.value })}
+          options={[{ value: "mine", label: "My scope" }, { value: "unsure", label: "Unsure" }, { value: "not_mine", label: "Not mine" }, { value: "", label: "All" }]} /></Field>
+        <Field label="Past answer"><Select value={filter.match} onChange={(e) => setFilter({ ...filter, match: e.target.value })}
+          options={[{ value: "", label: "All" }, { value: "match", label: "Matched" }, { value: "probable", label: "Probable" }, { value: "none", label: "Not found" }]} /></Field>
         <Field label="Status"><Select value={filter.status} onChange={(e) => setFilter({ ...filter, status: e.target.value })} options={["", ...STATUSES]} /></Field>
         <Field label="Change"><Select value={filter.change} onChange={(e) => setFilter({ ...filter, change: e.target.value })} options={["", "added", "changed"]} /></Field>
         <Field label="Approval"><Select value={filter.approved} onChange={(e) => setFilter({ ...filter, approved: e.target.value })}
@@ -120,7 +137,9 @@ function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
         <Field label="Search"><Input value={filter.q} onChange={(e) => setFilter({ ...filter, q: e.target.value })} /></Field>
         {can("rfp.approve") && <Button disabled={!sel.length} onClick={() => approve(sel).then(() => setSel([]))}><CheckCheck size={16} /> Approve selected ({sel.length})</Button>}
         {can("rfp.edit") && onRevise && <Button disabled={busy || !sel.length || sel.length > 30} onClick={() => onRevise(sel)}><Sparkles size={16} /> Ask AI to change selected</Button>}
-        {can("rfp.edit") && <Button disabled={busy || !sel.length} onClick={() => run(() => api.post(`/rfp/workspaces/${wid}/agents/compliance/run`, { requirement_ids: sel }), "Re-running compliance for selected")}><RefreshCw size={16} /> Re-run selected</Button>}
+        {can("rfp.edit") && <Button disabled={busy || !sel.length} onClick={() => confirm(`Ask AI to draft answers for ${sel.length} requirement(s)? This uses AI tokens.`) && run(() => api.post(`/rfp/workspaces/${wid}/agents/compliance/run`, { requirement_ids: sel }), "AI is drafting answers for the selected requirements")}><RefreshCw size={16} /> Ask AI for selected ({sel.length})</Button>}
+        {can("rfp.edit") && filter.scope !== "mine" && <Button disabled={busy || !sel.length} onClick={() => move(sel, "mine")}>Move to my scope</Button>}
+        {can("rfp.edit") && filter.scope !== "not_mine" && <Button disabled={busy || !sel.length} onClick={() => move(sel, "not_mine")}>Not mine</Button>}
       </div>
       {loading ? <Spinner /> : (
         <Table head={[<input key="all" type="checkbox" aria-label="Select all" onChange={(e) => setSel(e.target.checked ? (data || []).map((r) => r.id) : [])} />,
@@ -132,7 +151,13 @@ function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
               <td className="max-w-prose">{r.text}</td>
               <td className="whitespace-nowrap text-muted">{r.source_file}<div>{r.source_ref}</div></td>
               <td>{r.answer ? <StatusBadge status={r.answer.status} /> : <span className="text-muted">Pending</span>}{r.answer?.approved && <div><Badge tone="success">Approved</Badge></div>}</td>
-              <td>{scopeBy[r.number] && <><Badge tone={OWNER_TONE[scopeBy[r.number].owner] || "neutral"}>{scopeBy[r.number].owner}</Badge>
+              <td>{r.answer?.origin_detail?.scope ? <>
+                <Badge tone={r.answer.origin_detail.scope === "mine" ? "success" : r.answer.origin_detail.scope === "unsure" ? "warning" : "neutral"}>
+                  {{ mine: "My scope", unsure: "Unsure", not_mine: "Not mine" }[r.answer.origin_detail.scope as string]}</Badge>
+                <div className="text-sm text-muted">{r.answer.origin_detail.module || r.answer.origin_detail.scope_reason}</div>
+                {r.answer.origin_detail.match === "match" && <div className="text-sm">Matched {r.answer.origin_detail.similarity}%</div>}
+                {r.answer.origin_detail.match === "probable" && <div className="text-sm">Probable {r.answer.origin_detail.similarity}%</div>}</>
+                : scopeBy[r.number] && <><Badge tone={OWNER_TONE[scopeBy[r.number].owner] || "neutral"}>{scopeBy[r.number].owner}</Badge>
                 <div className="text-sm text-muted">{scopeBy[r.number].module}</div></>}</td>
               <td className="max-w-prose">{r.answer?.response}</td>
               <td>{r.answer?.origin}{r.answer?.origin_detail?.reused_from?.map((x: any, i: number) => <div key={i} className="text-sm text-muted">{x.customer} {x.date} v{x.product_version}</div>)}</td>

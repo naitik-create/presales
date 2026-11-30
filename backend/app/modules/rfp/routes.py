@@ -200,6 +200,7 @@ def req_out(r: RFPRequirement, c: RFPComplianceResponse | None) -> dict:
 @router.get("/workspaces/{wid}/requirements")
 def requirements(wid: int, status: str | None = None, category: str | None = None, change: str | None = None,
                  approved: bool | None = None, q: str | None = None, include_removed: bool = False,
+                 scope: str | None = None, match: str | None = None,
                  cu: CurrentUser = Depends(require("rfp.view")), db: Session = Depends(get_db)):
     query = (select(RFPRequirement, RFPComplianceResponse)
              .outerjoin(RFPComplianceResponse, RFPComplianceResponse.requirement_id == RFPRequirement.id)
@@ -216,7 +217,56 @@ def requirements(wid: int, status: str | None = None, category: str | None = Non
         query = query.where(RFPComplianceResponse.approved.is_(approved))
     if q:
         query = query.where(RFPRequirement.text.ilike(f"%{q}%"))
+    if scope:  # mine | not_mine | unsure (set by the keyword scope; see smartscan.py)
+        query = query.where(RFPComplianceResponse.origin_detail["scope"].astext == scope)
+    if match:  # match | probable | none (past-answer matching)
+        query = query.where(RFPComplianceResponse.origin_detail["match"].astext == match)
     return [req_out(r, c) for r, c in db.execute(query.order_by(RFPRequirement.id))]
+
+
+@router.get("/workspaces/{wid}/scope-summary")
+def scope_summary(wid: int, cu: CurrentUser = Depends(require("rfp.view")), db: Session = Depends(get_db)):
+    """How many requirements are in Motadata's scope, and how many of those matched a past answer."""
+    rows = db.execute(select(RFPComplianceResponse.origin_detail)
+                      .join(RFPRequirement, RFPRequirement.id == RFPComplianceResponse.requirement_id)
+                      .where(RFPRequirement.workspace_id == wid, RFPRequirement.active.is_(True))).scalars().all()
+    out = {"total": len(rows), "mine": 0, "not_mine": 0, "unsure": 0, "match": 0, "probable": 0, "none": 0}
+    for d in rows:
+        d = d or {}
+        if d.get("scope") in out:
+            out[d["scope"]] += 1
+        if d.get("scope") != "not_mine" and d.get("match") in out:
+            out[d["match"]] += 1
+    return out
+
+
+class ScopeIn(BaseModel):
+    requirement_ids: list[int]
+    scope: str  # mine | not_mine
+
+
+@router.post("/workspaces/{wid}/scope")
+def set_scope(wid: int, body: ScopeIn, cu: CurrentUser = Depends(require("rfp.edit")), db: Session = Depends(get_db)):
+    """Move requirements into or out of Motadata's scope. Moving in looks for a past answer (no AI); moving out marks
+    them Not Applicable. Approved answers are left alone. The Scope step gets a new version."""
+    from app.modules.rfp import service, smartscan
+    if body.scope not in ("mine", "not_mine") or not body.requirement_ids:
+        raise HTTPException(400, "Choose requirements and mine or not_mine")
+    ws = _ws(db, wid)
+    reqs = list(db.scalars(select(RFPRequirement).where(RFPRequirement.workspace_id == wid,
+                                                        RFPRequirement.id.in_(body.requirement_ids))))
+    scopes = {}
+    for r in reqs:
+        auto = smartscan.scope_of(r.text, "Technical")
+        scopes[r.id] = {"scope": body.scope, "product": auto["product"] if body.scope == "mine" else "",
+                        "module": auto["module"] if body.scope == "mine" else "",
+                        "reason": f"set by {cu.user.full_name or cu.user.username}"}
+    counts = service.smart_compliance(db, ws, reqs, scopes=scopes)
+    service.store_scope(db, ws, None)
+    stages.changed(db, ws, "scope", "Requirements moved in or out of Motadata scope")
+    audit(db, cu.user, "rfp.scope_changed", "rfp_workspace", wid, scope=body.scope, requirements=len(reqs))
+    db.commit()
+    return counts
 
 
 class AnswerIn(BaseModel):
@@ -907,7 +957,8 @@ def export(wid: int, kind: str = "compliance", cu: CurrentUser = Depends(require
         cons = _latest_runs(db, wid).get("considerations") or {}
         return {"text": workflow.considerations_text(ws.name, cons)}
     elif kind == "compliance":
-        data, mime, name = exports.compliance_sheet(ws.name, rows), XLSX, f"Compliance - {_safe(ws.name)}.xlsx"
+        mine = [(r, c) for r, c in rows if not (c and (c.origin_detail or {}).get("scope") == "not_mine")]
+        data, mime, name = exports.compliance_sheet(ws.name, mine), XLSX, f"Compliance - {_safe(ws.name)}.xlsx"
     elif kind == "internal":
         data, mime, name = exports.internal_workbook(ws.name, rows, _latest_runs(db, wid)), XLSX, f"RFP workspace - {_safe(ws.name)}.xlsx"
     elif kind in ("report", "report_pdf"):

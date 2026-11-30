@@ -6,6 +6,18 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
 ## Unreleased
 
 ### Added
+- RFP Intelligence: **low-cost analysis focused on Motadata's scope**. "Analyse RFP" no longer sends the whole RFP to
+  AI several times:
+  - requirements are found by rules (spreadsheet / table rows using the specification column, and shall / must
+    sentences); AI extraction is used only when rules find fewer than 5;
+  - each requirement is tagged My scope / Not mine / Unsure by keywords per ObserveOps / ServiceOps module (hardware,
+    cabling, commercial, eligibility and legal clauses are Not mine); unsure ones that match a past answer become mine;
+  - compliance by matching past submitted answers with the local search model plus word similarity: a match takes the
+    past status and answer (Yes -> Compliant), a probable match is prefilled to check, the rest are "Not found";
+  - the Scope step is built from these tags without AI; only the synopsis runs AI, on the key passages (title pages,
+    non-technical clauses, bid facts) instead of the full text; other steps are generated on demand;
+  - Compliance list: Scope and Past answer filters (My scope by default), a summary, "Move to my scope" / "Not mine",
+    and "Ask AI for selected" (with a confirmation) for the ones not found. The compliance Excel lists only rows in scope.
 - Submitted RFP repository: **bulk delete**. Tick entries (or "Select the ones with 0 answers") and delete them in
   one go, after a confirmation.
 - RFP Intelligence: **bid synopsis**. RFP analysis now fills 20 tender facts with references (tender no., authority, bid
