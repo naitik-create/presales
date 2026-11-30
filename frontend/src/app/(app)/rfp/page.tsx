@@ -3,7 +3,7 @@ import { Download, Plus, Upload } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Alert, Badge, Button, Field, Input, Modal, PageHeader, Select, Spinner, StatusBadge, Table, Tabs } from "@/components/ui";
+import { Alert, Badge, Button, Checkbox, Field, Input, Modal, PageHeader, Select, Spinner, StatusBadge, Table, Tabs } from "@/components/ui";
 import { api, download, fmtDate, money } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { useSession } from "@/lib/session";
@@ -85,6 +85,21 @@ function Submitted() {
   const [check, setCheck] = useState<any | null>(null);
   const [saved, setSaved] = useState("");
   const [saving, setSaving] = useState(false);
+  const [picked, setPicked] = useState<number[]>([]);
+  const [deleting, setDeleting] = useState(false);
+  const rows = data || [];
+  const manage = can("submitted.manage");
+  const toggle = (id: number, on: boolean) => setPicked((p) => (on ? [...p, id] : p.filter((x) => x !== id)));
+  async function deletePicked() {
+    if (!picked.length || !confirm(`Delete ${picked.length} past RFP${picked.length > 1 ? "s" : ""} with their answers and files? This cannot be undone.`)) return;
+    setDeleting(true); setError("");
+    const failed: number[] = [];
+    for (const id of picked) {
+      try { await api.del(`/knowledge/submitted/${id}`); } catch { failed.push(id); }
+    }
+    setPicked(failed); setDeleting(false); reload();
+    if (failed.length) setError(`${failed.length} could not be deleted. They are still selected.`);
+  }
   async function upload(form: FormData, another: boolean, el: HTMLFormElement) {
     if (saving) return;  // one save at a time: repeated clicks made duplicate entries
     setError(""); setSaved(""); setSaving(true);
@@ -108,10 +123,21 @@ function Submitted() {
         <p className="text-sm text-muted">Past RFPs with the responses Motadata submitted. Ranked below current documentation when answers are reused. Hold back at least three for testing.</p>
         {can("submitted.upload") && <Button variant="primary" onClick={() => setOpen(true)}><Upload size={16} /> Add past RFP</Button>}
       </div>
+      {manage && rows.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
+          <Button variant="danger" disabled={!picked.length} loading={deleting} onClick={deletePicked}>Delete selected ({picked.length})</Button>
+          <Button variant="ghost" onClick={() => setPicked(rows.filter((r) => !r.pairs).map((r) => r.id))}>Select the ones with 0 answers</Button>
+          {picked.length > 0 && <Button variant="ghost" onClick={() => setPicked([])}>Clear selection</Button>}
+        </div>)}
+      {error && !open && <div className="mb-2"><Alert tone="error">{error}</Alert></div>}
       {loading ? <Spinner /> : (
-        <Table head={["Customer", "Industry", "Submitted", "Version", "Pairs", "Test set", ""]} empty="No submitted RFPs yet.">
-          {(data || []).map((r) => (
+        <Table head={[...(manage ? [<Checkbox key="all" label="Select all" checked={rows.length > 0 && picked.length === rows.length}
+            indeterminate={picked.length > 0 && picked.length < rows.length}
+            onChange={(on) => setPicked(on ? rows.map((r) => r.id) : [])} />] : []),
+          "Customer", "Industry", "Submitted", "Version", "Pairs", "Test set", ""]} empty="No submitted RFPs yet.">
+          {rows.map((r) => (
             <tr key={r.id}>
+              {manage && <td><Checkbox label={`Select ${r.customer}`} checked={picked.includes(r.id)} onChange={(on) => toggle(r.id, on)} /></td>}
               <td className="font-semibold">{r.customer}<div className="text-sm text-muted">{r.title}</div></td><td>{r.industry}</td>
               <td>{fmtDate(r.submitted_on)}</td><td>{r.product_version}</td>
               <td>{r.pairs || <Badge tone="warning">0, sheet not read: delete and add again</Badge>}</td>
@@ -166,7 +192,7 @@ function Submitted() {
             <Table head={["Requirement", "Status", "Response", "Ref"]}>
               {detail.data.pairs.map((p: any) => <tr key={p.id}><td>{p.requirement}</td><td>{p.status}</td><td>{p.response}</td><td>{p.reference}</td></tr>)}
             </Table>
-            {can("submitted.manage") && <div><Button variant="danger" onClick={() => api.del(`/knowledge/submitted/${view}`).then(() => { setView(null); reload(); })}>Delete</Button></div>}
+            {can("submitted.manage") && <div><Button variant="danger" onClick={() => api.del(`/knowledge/submitted/${view}`).then(() => { setPicked((p) => p.filter((x) => x !== view)); setView(null); reload(); })}>Delete</Button></div>}
           </div>
         )}
       </Modal>

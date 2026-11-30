@@ -6,6 +6,8 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
 ## Unreleased
 
 ### Added
+- Submitted RFP repository: **bulk delete**. Tick entries (or "Select the ones with 0 answers") and delete them in
+  one go, after a confirmation.
 - RFP Intelligence: **bid synopsis**. RFP analysis now fills 20 tender facts with references (tender no., authority, bid
   type, value, EMD, tender fee, PBG, contract and AMC period, timeline, turnover, experience, certifications, OEM/MAF
   criteria, Make in India, consortium, evaluation method, payment terms, SLA and penalties, LD) plus ranked red flags.
