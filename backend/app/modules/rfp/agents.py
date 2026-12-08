@@ -40,14 +40,17 @@ The proposed response is customer-facing, concise and factual. Put caveats and a
 
 FACT = _obj({"value": S, "ref": S})
 ANALYSIS_SCHEMA = _obj({
-    "bid_facts": _obj({key: FACT for key, _label in BID_FACTS}),
+    # A list with the fact's key, not an object with 20 properties: the API rejects that structured-output grammar as
+    # too large ("compiled grammar is too large").
+    "bid_facts": {"type": "array", "items": _obj({"key": {"type": "string", "enum": [k for k, _l in BID_FACTS]},
+                                                  "value": S, "ref": S})},
     "red_flags": {"type": "array", "items": _obj({"issue": S, "impact": {"type": "string", "enum": ["High", "Medium", "Low"]},
                                                    "ref": S})},
     "summary": S, "objectives": SA, "scope": SA, "submission_requirements": SA,
     "dates": {"type": "array", "items": _obj({"item": S, "date": S, "ref": S})},
     "milestones": SA, "mandatory_conditions": SA, "missing_information": SA})
 ANALYSIS_SYSTEM = f"""Analyse this RFP. Give references (page, sheet or section) in brackets for every date and condition.
-bid_facts is the bid synopsis the presales team reads first. For each fact give the value as the RFP states it, with
+bid_facts is the bid synopsis the presales team reads first: one entry per fact key. For each fact give the value as the RFP states it, with
 amounts, currency, percentages and durations exactly as written, and the reference. When the RFP does not state it,
 the value is "{NOT_STATED}" and the reference is empty. The facts are:
 {chr(10).join(f"- {key}: {label}" for key, label in BID_FACTS)}

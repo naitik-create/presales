@@ -445,15 +445,22 @@ def process(db: Session, job: Job, ctx: JobContext) -> dict:
     stages.reset_state(db, ws.id)  # fresh analysis: every review step starts again
     # Only the synopsis runs now, on the key passages. Other steps are generated on demand from the Bid workflow.
     ctx.progress(85, f"Running {A.DOC_AGENT_LABELS['analysis']} on the key passages")
-    store_agent_run(db, ws, "analysis", run_doc_agent(db, ws, "analysis", job), job)
+    synopsis_error = ""
+    try:
+        store_agent_run(db, ws, "analysis", run_doc_agent(db, ws, "analysis", job), job)
+    except Exception as e:  # requirements, scope and compliance are kept; the synopsis can be generated again
+        db.rollback()
+        ws = db.get(RFPWorkspace, ws.id)
+        synopsis_error = str(e).split("\n")[0][:300]
     ws.status = "Awaiting Review"
     db.commit()
     if job.created_by:
         notify(db, job.created_by, "rfp_done", f"RFP analysis ready: {ws.name}",
                f"{len(new)} requirements, {counts['mine']} in Motadata scope ({counts['match']} matched past answers, "
                f"{counts['probable']} probable, {counts['none']} to answer), {counts['unsure']} unsure. "
-               f"Estimated cost {workspace_cost(db, ws.id):.2f}.", f"/rfp/{ws.id}")
-    return {"requirements": len(new), "method": method, **counts}
+               + (f"Synopsis failed ({synopsis_error}); press Generate on the Synopsis step. " if synopsis_error else "")
+               + f"Estimated cost {workspace_cost(db, ws.id):.2f}.", f"/rfp/{ws.id}")
+    return {"requirements": len(new), "method": method, **counts, "synopsis_error": synopsis_error}
 
 
 @handler("rfp.agent")

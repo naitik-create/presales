@@ -137,6 +137,9 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
   for Sources, Approvals and Sizing rules.
 
 ### Fixed
+- RFP analysis failed at the synopsis with "compiled grammar is too large": the 20 bid facts are now requested as one
+  keyed list instead of 20 object properties. A synopsis failure no longer fails the whole analysis: requirements,
+  scope and compliance are kept and the Synopsis step can be generated again.
 - Submitted RFP repository: compliance sheets with a "Clause No." column before the specification column were read
   as 0 answers (the clause number was taken as the requirement). Number-like columns are now skipped, the most
   specific heading wins, and sheets with only a remarks column are read (status taken from "Complied..." etc.).

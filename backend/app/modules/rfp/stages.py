@@ -226,13 +226,15 @@ def export_blocked(db: Session, wid: int, kind: str) -> str | None:
 
 
 # ---------- AI revision ----------
-def _facts_obj(facts) -> dict:
-    """bid_facts are stored as a labelled list; the analysis schema has them as an object."""
+def _facts_obj(facts) -> list[dict]:
+    """bid_facts are stored as a labelled list; the analysis schema has them as [{key, value, ref}]."""
     if isinstance(facts, dict):
+        facts = bidpack.facts_list(facts)
+    if any(isinstance(f, dict) and "key" in f for f in facts or []):
         return facts
     by_label = {f.get("item"): f for f in facts or []}
-    return {key: {"value": (by_label.get(label) or {}).get("value", bidpack.NOT_STATED),
-                  "ref": (by_label.get(label) or {}).get("ref", "")} for key, label in bidpack.BID_FACTS}
+    return [{"key": key, "value": (by_label.get(label) or {}).get("value", bidpack.NOT_STATED),
+             "ref": (by_label.get(label) or {}).get("ref", "")} for key, label in bidpack.BID_FACTS]
 
 
 def _for_ai(stage: str, current: dict) -> dict:

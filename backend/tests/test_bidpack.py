@@ -129,3 +129,12 @@ def test_scope_workbook():
                                            "Log management", "Compliant"]
     assert ws.cell(row=5, column=5).value == "Shared"
     assert wb["Scope summary"].cell(row=2, column=1).value == "Motadata gap"
+
+
+def test_facts_list_from_keyed_model_output():
+    rows = bidpack.facts_list([{"key": "emd", "value": "Not stated", "ref": ""},
+                               {"key": "emd", "value": "INR 2 lakh", "ref": "p.4"},
+                               {"key": "pbg", "value": "5%", "ref": "p.9"}])
+    by = {r["item"]: r for r in rows}
+    assert len(rows) == len(bidpack.BID_FACTS)
+    assert by["EMD / bid security"]["value"] == "INR 2 lakh" and by["Performance bank guarantee"]["ref"] == "p.9"

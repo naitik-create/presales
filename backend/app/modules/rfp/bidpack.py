@@ -102,7 +102,13 @@ def _merge_facts(cur: dict, new: dict) -> dict:
 def facts_list(facts) -> list[dict]:
     """The model returns bid_facts as an object; store it as an ordered, labelled list for display and export."""
     if isinstance(facts, list):
-        return facts  # already converted
+        if not any(isinstance(f, dict) and "key" in f for f in facts):
+            return facts  # already converted
+        by_key: dict = {}  # model output [{key, value, ref}], maybe from several windows: a stated value wins
+        for f in facts:
+            if isinstance(f, dict) and f.get("key"):
+                by_key[f["key"]] = _merge_facts(by_key, {f["key"]: f})[f["key"]]
+        facts = by_key
     facts = facts or {}
     rows = []
     for key, label in BID_FACTS:
