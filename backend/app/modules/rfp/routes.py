@@ -22,7 +22,7 @@ from app.models.rfp import (RFPAgentRun, RFPComplianceResponse, RFPDocument, RFP
                             RFPWorkspace)
 from app.modules.knowledge.routes import add_pairs
 from app.modules.rfp import agents as A
-from app.modules.rfp import bidparams, boq_client, chat, exports, hwsizing, stages, workflow
+from app.modules.rfp import bidparams, boq_client, chat, exports, hwsizing, playbook, stages, workflow
 from app.modules.rfp.service import compliance_digest, workspace_cost
 from app.parsing.extract import docx_to_pdf, extract
 
@@ -899,7 +899,7 @@ def proposal_job(db: Session, job: Job, ctx: JobContext) -> dict:
             f"<compliance_answers>\n{compliance_digest(db, ws)[:200000]}\n</compliance_answers>\n</workspace_material>\n"
             f"<knowledge>\n{retrieval.format_hits(hits)}\n</knowledge>\n{sample_text}")
     ctx.progress(20, "Writing proposal content")
-    out = ai.call(db, "proposal_generation", system=A.PROPOSAL_SYSTEM, user=user, schema=A.PROPOSAL_SCHEMA,
+    out = ai.call(db, "proposal_generation", system=playbook.with_playbook(db, A.PROPOSAL_SYSTEM), user=user, schema=A.PROPOSAL_SCHEMA,
                   user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
     content = {s["placeholder"]: s["content"] for s in out["sections"]}
     n = (db.scalar(select(func.max(RFPProposal.version)).where(RFPProposal.workspace_id == ws.id)) or 0) + 1
@@ -1037,3 +1037,37 @@ def _safe(s: str) -> str:
 
 def _404():
     raise HTTPException(404, "Not found")
+
+
+# ---------- Bid playbook (stored in system_settings["bid_playbook"]) ----------
+def _playbook_view(pb: "playbook.Playbook", saved: bool) -> dict:
+    prefix = playbook.render_prefix(pb)
+    return {"playbook": pb.model_dump(mode="json"), "saved": saved, "warnings": playbook.warnings(pb),
+            "prompts_on": playbook.flag(pb, "playbook_prompts"), "prefix": prefix, "prefix_chars": len(prefix),
+            "budget_chars": playbook.PREFIX_BUDGET}
+
+
+@router.get("/playbook")
+def get_playbook(cu: CurrentUser = Depends(require("rfp.view")), db: Session = Depends(get_db)):
+    return _playbook_view(playbook.load_playbook(db), playbook.is_saved(db))
+
+
+@router.post("/playbook/validate")
+def validate_playbook(body: dict, cu: CurrentUser = Depends(require("rfp.view"))):
+    """Check a playbook JSON without saving it."""
+    pb, errors = playbook.validate(body)
+    if errors:
+        return {"ok": False, "errors": errors}
+    return {"ok": True, "errors": [], **_playbook_view(pb, False)}
+
+
+@router.put("/playbook")
+def put_playbook(body: dict, cu: CurrentUser = Depends(require("rfp.approve")), db: Session = Depends(get_db)):
+    try:
+        pb = playbook.save_playbook(db, body)
+    except ValueError as e:
+        raise HTTPException(422, "; ".join(f"{x['path'] or 'playbook'}: {x['message']}" for x in e.args[0]))
+    audit(db, cu.user, "rfp.playbook_saved", "system_setting", playbook.SETTING_KEY,
+          gaps=len(pb.capability_gaps), references=len(pb.references), prompts_on=playbook.flag(pb, "playbook_prompts"))
+    db.commit()
+    return _playbook_view(pb, True)

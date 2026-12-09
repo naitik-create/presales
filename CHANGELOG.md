@@ -6,6 +6,9 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
 ## Unreleased
 
 ### Added
+- Knowledge Hub: **Bid playbook** tab. The bid team's standing facts and rules (capability gaps, OEM qualification
+  facts, mandatory notes, output rules) are kept as validated JSON, and each RFP AI step reads a short summary of them
+  when the flag `feature_flags.playbook_prompts` is on (off by default). Contact details are never sent to the AI.
 - RFP Intelligence: **low-cost analysis focused on Motadata's scope**. "Analyse RFP" no longer sends the whole RFP to
   AI several times:
   - requirements are found by rules (spreadsheet / table rows using the specification column, and shall / must

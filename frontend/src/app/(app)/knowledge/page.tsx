@@ -6,6 +6,7 @@ import { Alert, Badge, Button, buttonClass, cx, Drawer, Field, Input, Modal, Num
 import { api, download, fmtDate } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { useSession } from "@/lib/session";
+import { Playbook } from "./playbook";
 import { AddSiteDrawer, PrebidImport, Sites } from "./sites";
 
 type Panel = "" | "upload" | "url" | "section";
@@ -67,12 +68,14 @@ function KnowledgeHome() {
         ...(can("knowledge.approve") ? [{ key: "approval", label: waiting ? `Approvals (${waiting})` : "Approvals" }] : []),
         { key: "sizing", label: "Sizing rules" },
         { key: "search", label: "Test search" },
+        ...(can("rfp.view") ? [{ key: "playbook", label: "Bid playbook" }] : []),
       ]} />
       {view === "sources" && <Sources key={refresh} initialSource={params.get("source")} onNewSection={() => setPanel("section")} onAdd={setPanel} onOpenSite={openSite} />}
       {view === "sites" && <Sites key={`s${refresh}`} onAdd={() => setAddSite(true)} open={site} setOpen={setSite} />}
       {view === "approval" && <Approvals onChanged={() => pending.reload()} />}
       {view === "sizing" && <Sizing />}
       {view === "search" && <TestSearch />}
+      {view === "playbook" && can("rfp.view") && <Playbook />}
       <AddSiteDrawer open={addSite} onClose={() => setAddSite(false)} onDone={(id) => { setAddSite(false); setRefresh((r) => r + 1); openSite(id); }} />
       <PrebidImport open={prebid} onClose={() => setPrebid(false)} onDone={() => { setPrebid(false); setRefresh((r) => r + 1); pending.reload(); }} />
       <AddPanels panel={panel} onClose={() => setPanel("")} onDone={() => { setPanel(""); setRefresh((r) => r + 1); pending.reload(); }} />

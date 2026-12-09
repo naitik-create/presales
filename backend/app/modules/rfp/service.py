@@ -17,6 +17,7 @@ from app.models.rfp import RFPAgentRun, RFPComplianceResponse, RFPDocument, RFPR
 from app.modules.ask.sizing import apply_rules, required_inputs
 from app.modules.rfp import agents as A
 from app.modules.rfp import bidpack, hwsizing, smartscan
+from app.modules.rfp.playbook import with_playbook
 from app.common.text import normalise
 from app.parsing.extract import extract
 
@@ -182,7 +183,7 @@ def run_compliance(db: Session, ws: RFPWorkspace, reqs: list[RFPRequirement], ct
                           f"Requirement: {x.requirement}\nStatus: {x.status}\nResponse: {x.response}</source>" for x in past)
             parts.append(f'<requirement id="{r.id}" ref="{r.source_file} {r.source_ref}">{r.text}</requirement>\n'
                          f"<sources>\n{retrieval.format_hits(hits)}\n{p}\n</sources>")
-        out = ai.call(db, "technical_compliance", system=A.COMPLIANCE_SYSTEM, user="\n\n".join(parts),
+        out = ai.call(db, "technical_compliance", system=with_playbook(db, A.COMPLIANCE_SYSTEM), user="\n\n".join(parts),
                       schema=A.COMPLIANCE_SCHEMA, user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
         by_id = {str(r.id): r for r in batch}
         for a in out["answers"]:
@@ -271,7 +272,7 @@ def run_scope(db: Session, ws: RFPWorkspace, job: Job) -> dict:
     for i in range(0, len(rows), SCOPE_BATCH):
         listing = "\n".join(f"{r.number} | {r.category} | {r.source_file} {r.source_ref} | {' '.join(r.text.split())[:500]}"
                             f" | {c.status if c else 'pending'}" for r, c in rows[i:i + SCOPE_BATCH])
-        out = ai.call(db, agent_key, system=system, user=f'<document name="requirements">\n{listing}\n</document>\n{knowledge}',
+        out = ai.call(db, agent_key, system=with_playbook(db, system), user=f'<document name="requirements">\n{listing}\n</document>\n{knowledge}',
                       schema=schema, user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
         bidpack.merge_outputs(merged, out)
     bidpack.finalise_scope(merged, [r.number for r, _ in rows])
@@ -320,7 +321,7 @@ def run_considerations(db: Session, ws: RFPWorkspace, job: Job) -> dict:
     allowed = set(db.scalars(select(KnowledgeSection.key)))
     hits = retrieval.search(db, "Motadata standard deviations exclusions commercial terms partner responsibilities "
                                 "OEM eligibility MAF", allowed, sections=SCOPE_SECTIONS, top_k=6)
-    out = ai.call(db, agent_key, system=system,
+    out = ai.call(db, agent_key, system=with_playbook(db, system),
                   user=f"<bid_material>\n{considerations_material(db, ws)}\n</bid_material>\n"
                        f"<knowledge>\n{retrieval.format_hits(hits)}\n</knowledge>",
                   schema=schema, user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
@@ -373,7 +374,7 @@ def run_doc_agent(db: Session, ws: RFPWorkspace, key: str, job: Job) -> dict:
         extra += f"\n<knowledge>\n{retrieval.format_hits(hits)}\n</knowledge>"
     if key == "prebid":
         extra += past_prebid_material(db)
-    sys = system
+    sys = with_playbook(db, system)
     if key == "architecture":
         names = required_inputs(list(db.scalars(select(SizingRule).where(SizingRule.active.is_(True)))))
         sys += f"\nSizing input names: {', '.join(names) or '(none configured)'}."
