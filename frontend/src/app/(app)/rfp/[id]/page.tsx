@@ -1,5 +1,5 @@
 "use client";
-import { CheckCheck, MessageSquare, Download, Play, RefreshCw, Sparkles, Upload } from "lucide-react";
+import { CheckCheck, MessageSquare, Download, Play, RefreshCw, Sparkles } from "lucide-react";
 import { use, useState } from "react";
 import { Alert, Badge, Button, Card, Field, Input, Modal, PageHeader, Progress, Select, Spinner, StatusBadge, Table, Tabs, Textarea } from "@/components/ui";
 import { api, download, fmtDate, money } from "@/lib/api";
@@ -64,28 +64,55 @@ function Documents({ w, reload, run, busy }: any) {
   const { can } = useSession();
   const [role, setRole] = useState("rfp");
   const [err, setErr] = useState("");
-  async function upload(form: FormData) {
+  const [uploading, setUploading] = useState(false);
+  const [done, setDone] = useState("");
+  const ROLE_LABEL: Record<string, string> = { rfp: "RFP documents", corrigendum: "Corrigendum", revised: "Revised RFP", submitted: "Final submitted documents" };
+  /** Upload as soon as files are chosen: there is no separate Upload step to forget. */
+  async function upload(input: HTMLInputElement) {
+    const files = Array.from(input.files || []);
+    if (!files.length) return;
+    const form = new FormData();
+    files.forEach((f) => form.append("files", f));
     form.set("role", role);
-    try { await api.upload(`/rfp/workspaces/${w.id}/documents`, form); reload(); } catch (e) { setErr((e as Error).message); }
+    setErr(""); setDone(""); setUploading(true);
+    try {
+      await api.upload(`/rfp/workspaces/${w.id}/documents`, form);
+      setDone(`${files.length} file${files.length > 1 ? "s" : ""} uploaded as ${ROLE_LABEL[role] || role}.`);
+      reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setUploading(false);
+      input.value = "";
+    }
   }
   const hasRfp = w.documents.some((d: any) => d.role === "rfp");
+  const others = w.documents.filter((d: any) => d.role !== "rfp").length;
+  const blocked = uploading ? "Wait for the upload to finish."
+    : busy ? "A job is already running for this RFP; wait for it to finish (progress is shown above)."
+    : !hasRfp ? (others ? "None of the uploaded files is of type \"RFP documents\". Choose that type and upload the RFP." : "Upload the RFP first: choose the type \"RFP documents\" and pick the files.")
+    : "";
   return (
     <div className="flex flex-col gap-4">
       {err && <Alert tone="error">{err}</Alert>}
+      {done && <Alert tone="success">{done}</Alert>}
       {can("rfp.edit") && (
         <Card title="Upload">
-          <form className="flex flex-wrap items-end gap-4" onSubmit={(e) => { e.preventDefault(); upload(new FormData(e.currentTarget)); e.currentTarget.reset(); }}>
+          <div className="flex flex-wrap items-end gap-4">
             <Field label="Type"><Select value={role} onChange={(e) => setRole(e.target.value)} options={[
               { value: "rfp", label: "RFP documents" }, { value: "corrigendum", label: "Corrigendum (changes only)" },
               { value: "revised", label: "Revised RFP (full replacement)" }, { value: "submitted", label: "Final submitted documents" }]} /></Field>
-            <Field label="Files" hint="PDF, DOCX, DOC, XLSX, XLS, CSV, TXT or ZIP. Scanned English PDFs are read with OCR."><input type="file" name="files" multiple required /></Field>
-            <Button type="submit"><Upload size={16} /> Upload</Button>
-          </form>
-          <div className="mt-4 flex flex-wrap gap-2">
-            <Button variant="primary" disabled={!hasRfp || busy} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/process`), "Processing queued.")}><Play size={16} /> Analyse RFP</Button>
-            <Button disabled={busy} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/corrigendum?mode=corrigendum`), "Corrigendum queued.")}>Process corrigendum</Button>
-            <Button disabled={busy} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/corrigendum?mode=revised`), "Revised RFP queued.")}>Process revised RFP</Button>
+            <Field label="Files" hint="Files upload as soon as you choose them. PDF, DOCX, DOC, XLSX, XLS, CSV, TXT or ZIP. Scanned English PDFs are read with OCR.">
+              <input type="file" name="files" multiple disabled={uploading} aria-label="Choose files to upload" onChange={(e) => upload(e.currentTarget)} />
+            </Field>
+            {uploading && <span className="flex items-center gap-2 text-sm text-muted"><Spinner /> Uploading…</span>}
           </div>
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <Button variant="primary" disabled={!!blocked} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/process`), "Processing queued.")}><Play size={16} /> Analyse RFP</Button>
+            <Button disabled={busy || uploading} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/corrigendum?mode=corrigendum`), "Corrigendum queued.")}>Process corrigendum</Button>
+            <Button disabled={busy || uploading} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/corrigendum?mode=revised`), "Revised RFP queued.")}>Process revised RFP</Button>
+          </div>
+          {blocked && <p className="mt-2 text-sm text-muted">Analyse RFP is unavailable: {blocked}</p>}
         </Card>
       )}
       <Table head={["Document", "Type", "Revision", "Status", "Extracted", "Uploaded", ""]} empty="No documents uploaded.">

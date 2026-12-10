@@ -114,6 +114,8 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
   `docs/UBUNTU-INSTALL.md`.
 
 ### Changed
+- RFP Documents tab: files upload as soon as they are chosen (no separate Upload button), and when **Analyse RFP** is
+  unavailable the screen says why (no file of type "RFP documents" yet, upload in progress, or a job running).
 - RFP workspace tabs: Documents, Bid workflow, Other analysis (architecture, risks, PQ/TQ, BOQ inputs, executive
   synopsis), Proposal, Export and submit. Requirements and Bid parameters now live in workflow steps 5 and 6. Editing
   an agent output anywhere saves a new version instead of overwriting.
