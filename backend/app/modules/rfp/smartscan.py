@@ -25,6 +25,12 @@ REQ_VERBS = re.compile(
 SENTENCE_END = re.compile(r"(?<=[.;:])\s+(?=[A-Z(•\-\d])")
 BULLET = re.compile(r"^\s*(?:[•\-–*▪●]|\(?[a-z0-9ivx]{1,4}[.)])\s+", re.I)
 TABLE_REF = re.compile(r"(!R\d+$|^R\d+$|table row)")
+# A new specification row inside running text: PDFs often flow a "The tool should ..." table without full stops.
+ROW_START = re.compile(r"(?:The|This|Proposed|Offered)\s+(?:proposed\s+|offered\s+)?"
+                       r"(?:tool|solution|system|software|platform|application|product)s?\s+(?:should|shall|must)\b"
+                       r"|Ability to\b")
+ROW_SPLIT = re.compile(rf"\s+(?={ROW_START.pattern})")
+PAGE_LINE = re.compile(r"^\s*page\s+\d+(?:\s+of\s+\d+)?\s*$", re.I)
 
 
 def _cells(seg: dict) -> list[str]:
@@ -61,19 +67,86 @@ def _ok(t: str) -> bool:
     return MIN_LEN <= len(t) <= MAX_LEN and sum(ch.isalpha() for ch in t) >= 12
 
 
-def find_requirements(segments: list[dict], file: str) -> list[dict]:
-    """segments: a document's extracted parts [{ref, section, text}]. Returns [{text, ref, section, file, category}]."""
+def _pieces(t: str) -> list[str]:
+    """Split a requirement longer than MAX_LEN at commas / semicolons (else at spaces) instead of dropping it."""
+    t = _clean(t)
+    if len(t) <= MAX_LEN:
+        return [t]
+    out: list[str] = []
+    cur = ""
+    for part in re.split(r"(?<=[,;])\s+", t):
+        while len(part) > MAX_LEN:  # one piece with no comma: cut at the last space
+            cut = part.rfind(" ", 0, MAX_LEN)
+            cut = cut if cut > 0 else MAX_LEN
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(part[:cut])
+            part = part[cut:].strip()
+        if cur and len(cur) + 1 + len(part) > MAX_LEN:
+            out.append(cur)
+            cur = part
+        else:
+            cur = f"{cur} {part}".strip()
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _norm_line(line: str) -> str:
+    return re.sub(r"\d+", "#", " ".join(line.split()).lower())
+
+
+def _repeated_lines(segments: list[dict]) -> set[str]:
+    """Page headers / footers: lines (digits ignored) on at least 3 pages and 30% of the running-text pages."""
+    pages = [seg for seg in segments if not _is_table(seg)]
+    if len(pages) < 3:
+        return set()
+    count: dict[str, int] = {}
+    for seg in pages:
+        for line in {_norm_line(x) for x in seg["text"].split("\n")}:
+            if len(line) >= 8:
+                count[line] = count.get(line, 0) + 1
+    return {line for line, n in count.items() if n >= 3 and n >= 0.3 * len(pages)}
+
+
+def _prose(text: str, repeated: set[str]) -> str:
+    """Running text without page headers / footers and without the short sub-headings of a capability table
+    ("Incident management") that sit between rows, so they don't end up glued to a requirement."""
+    lines = text.split("\n")
+    keep: list[str] = []
+    for i, line in enumerate(lines):
+        bare = line.strip()
+        if not bare or PAGE_LINE.match(bare) or _norm_line(bare) in repeated:
+            continue
+        nxt = next((x.strip() for x in lines[i + 1:] if x.strip()), "")
+        prev = lines[i - 1] if i else ""
+        heading = (len(bare) <= 60 and bare[0].isupper() and not REQ_VERBS.search(bare) and bare[-1] not in ".,;:"
+                   and (not nxt or ROW_START.match(nxt) is not None) and (not keep or prev.endswith("  ")))
+        if not heading:
+            keep.append(line)
+    return "\n".join(keep)
+
+
+def find_requirements(segments: list[dict], file: str, rows: bool = False) -> list[dict]:
+    """segments: a document's extracted parts [{ref, section, text}]. Returns [{text, ref, section, file, category}].
+
+    rows (flag requirement_rows): also split flowed "The tool should ..." tables into one requirement per row, drop page
+    headers / footers and table sub-headings, split over-long text instead of dropping it, and file bid-process
+    instructions under Submission."""
     out: list[dict] = []
     seen: set[str] = set()
     col: dict[str, int | None] = {}  # table / sheet -> requirement column once its header row is seen
 
+    repeated = _repeated_lines(segments) if rows else set()
+
     def add(text: str, seg: dict) -> None:
-        text = _clean(text)
-        key = text.lower()
-        if _ok(text) and key not in seen:
-            seen.add(key)
-            out.append({"text": text, "ref": seg.get("ref", ""), "section": seg.get("section", ""), "file": file,
-                        "category": category(text, seg.get("section", ""))})
+        for text in _pieces(text) if rows else [_clean(text)]:
+            key = text.lower()
+            if _ok(text) and key not in seen:
+                seen.add(key)
+                out.append({"text": text, "ref": seg.get("ref", ""), "section": seg.get("section", ""), "file": file,
+                            "category": category(text, seg.get("section", ""), bid_process=rows)})
 
     for seg in segments:
         if _is_table(seg):
@@ -84,16 +157,17 @@ def find_requirements(segments: list[dict], file: str) -> list[dict]:
                 col[table] = h
                 continue
             i = col.get(table)
-            if i is not None and i < len(cells) and _ok(cells[i]):
+            if i is not None and i < len(cells) and len(cells[i]) >= MIN_LEN:
                 add(cells[i], seg)
             else:  # no header seen: the longest cell, when it reads like text
                 best = max(cells, key=len) if cells else ""
-                if _ok(best) and (REQ_VERBS.search(best) or (len(best) >= 30 and len(cells) >= 2)):
+                if len(best) >= MIN_LEN and (REQ_VERBS.search(best) or (len(best) >= 30 and len(cells) >= 2)):
                     add(best, seg)
             continue
-        for sentence in SENTENCE_END.split(seg["text"]):
-            if REQ_VERBS.search(sentence):
-                add(sentence, seg)
+        for sentence in SENTENCE_END.split(_prose(seg["text"], repeated) if rows else seg["text"]):
+            for row in ROW_SPLIT.split(sentence) if rows else [sentence]:
+                if REQ_VERBS.search(row):
+                    add(row, seg)
     return out
 
 
@@ -113,13 +187,23 @@ CATEGORY_WORDS: list[tuple[str, tuple[str, ...]]] = [
                         "project manager", "documentation", "handover", "acceptance test", "uat", "migration")),
 ]
 NON_TECHNICAL = {"Submission", "PQ", "Commercial", "Legal"}
+# Instructions to bidders ("the offer should remain valid for 90 days", "L1 bidder will be selected"). Only used when
+# the text names no Motadata capability, so "the bidder shall configure SNMP polling" stays Technical.
+BID_LEGAL_WORDS = ("integrity pact", "integrity agreement", "non-disclosure", "nda", "counter party", "counter-party",
+                   "guarantee", "exit management", "sub-contract", "subcontract", "publicity", "breach")
+BID_PROCESS_WORDS = ("bidder", "bidders", "bid", "bids", "offer", "l1", "tender", "rfp", "signatory", "signed",
+                     "self-certificate", "self certificate", "deadline", "validity")
 
 
-def category(text: str, section: str = "") -> str:
+def category(text: str, section: str = "", bid_process: bool = False) -> str:
     t = " ".join(f"{section} {text}".lower().split())
     for cat, words in CATEGORY_WORDS:
         if any(_has(t, w) for w in words):
             return cat
+        if cat == "Legal" and bid_process and any(_has(t, w) for w in BID_LEGAL_WORDS):
+            return cat
+    if bid_process and any(_has(t, w) for w in BID_PROCESS_WORDS) and not _module_hits(t):
+        return "Submission"
     return "Technical"
 
 
@@ -202,17 +286,23 @@ def _has(t: str, word: str) -> bool:
     return re.search(rf"(?<![a-z0-9]){re.escape(word)}{end}", t) is not None
 
 
+def _module_hits(t: str) -> list[tuple[str, str, str]]:
+    """(product, module, matched word) for each module whose keywords appear in the lower-cased text."""
+    hits: list[tuple[str, str, str]] = []
+    for product, module, words in MODULE_WORDS:
+        w = next((w for w in words if _has(t, w)), None)
+        if w:
+            hits.append((product, module, w))
+    return hits
+
+
 def scope_of(text: str, cat: str = "Technical") -> dict:
     """{"scope": mine | not_mine | unsure, "product", "module", "reason"}"""
     t = " ".join(text.lower().split())
     if cat in NON_TECHNICAL:
         return {"scope": "not_mine", "product": "", "module": "",
                 "reason": f"{cat} clause: covered in the Synopsis, not in the technical compliance"}
-    hits: list[tuple[str, str, str]] = []
-    for product, module, words in MODULE_WORDS:
-        w = next((w for w in words if _has(t, w)), None)
-        if w:
-            hits.append((product, module, w))
+    hits = _module_hits(t)
     specific = [h for h in hits if h[0] != "Platform"]
     other = next((w for w in NOT_MINE_WORDS if _has(t, w)), None)
     if other and not MONITOR_WORDS.search(t):

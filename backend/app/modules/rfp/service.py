@@ -17,6 +17,7 @@ from app.models.rfp import RFPAgentRun, RFPComplianceResponse, RFPDocument, RFPR
 from app.modules.ask.sizing import apply_rules, required_inputs
 from app.modules.rfp import agents as A
 from app.modules.rfp import bidpack, hwsizing, smartscan
+from app.modules.rfp import playbook
 from app.modules.rfp.playbook import with_playbook
 from app.common.text import normalise
 from app.parsing.extract import extract
@@ -85,16 +86,16 @@ def extract_requirements(db: Session, ws: RFPWorkspace, docs: list[RFPDocument],
 MIN_RULE_REQUIREMENTS = 5  # fewer found by rules (a scanned or unusual RFP): fall back to AI extraction
 
 
-def rule_requirements(docs: list[RFPDocument]) -> list[dict]:
-    """Requirements found by rules (table rows, shall / must sentences). No AI."""
+def rule_requirements(docs: list[RFPDocument], rows: bool = False) -> list[dict]:
+    """Requirements found by rules (table rows, shall / must sentences). No AI. rows: flag requirement_rows."""
     found: list[dict] = []
     for d in docs:
-        found += smartscan.find_requirements(d.extracted or [], d.name)
+        found += smartscan.find_requirements(d.extracted or [], d.name, rows=rows)
     return found
 
 
 def find_requirements(db: Session, ws: RFPWorkspace, docs: list[RFPDocument], ctx: JobContext, job: Job) -> tuple[list[dict], str]:
-    found = rule_requirements(docs)
+    found = rule_requirements(docs, rows=playbook.flag(playbook.load_playbook(db), "requirement_rows"))
     if len(found) >= MIN_RULE_REQUIREMENTS:
         return found, "rules"
     return extract_requirements(db, ws, docs, ctx, job), "ai"

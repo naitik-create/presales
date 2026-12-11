@@ -85,3 +85,67 @@ def test_scope_matrix():
     assert [r["owner"] for r in m["matrix"]] == ["Motadata", "Not applicable", "Shared"]
     assert m["modules_in_scope"][0]["module"] == "Network monitoring"
     assert m["out_of_scope"] == [{"item": "42U rack", "ref": "p.2"}]
+
+
+# A capability table that a PDF flows into running text: one row per line, no full stops, sub-headings between rows,
+# and the same page header on every page. Synthetic text.
+HEADER = "Tender for Monitoring Tools for 05 (five) years   \n"
+
+
+def _page(n: int, body: str) -> dict:
+    return {"ref": f"p.{n}", "section": "", "text": f"{HEADER}Page {n} of 9   \n{body}"}
+
+
+TABLE_PAGES = [
+    _page(1, "Capabilities Compliant \n(Y/N) \nIncident management   \n"
+             "The tool should create tickets from email and web forms   \n"
+             "The tool should allow technicians to link, merge or clone incidents and record the root cause of a \n"
+             "problem   \n"
+             "Ability to assign tickets by round robin   \n"
+             "Problem management   "),
+    _page(2, "The tool should allow technicians to mark a problem as known error   \n"
+             "The solution shall integrate with Microsoft \nActive Directory for user sync   "),
+    _page(3, "The bidder shall bear all costs of preparing the bid."),
+]
+
+
+def test_flowed_capability_table_gives_one_requirement_per_row():
+    texts = [r["text"] for r in S.find_requirements(TABLE_PAGES, "rfp.pdf", rows=True)]
+    assert texts[:5] == [
+        "The tool should create tickets from email and web forms",
+        "The tool should allow technicians to link, merge or clone incidents and record the root cause of a problem",
+        "Ability to assign tickets by round robin",
+        "The tool should allow technicians to mark a problem as known error",
+        "The solution shall integrate with Microsoft Active Directory for user sync",
+    ]
+    # page header, "Page n of 9" and sub-headings never become part of a requirement
+    assert not any("Tender for" in t or "Page " in t or "management" in t.split()[-1] for t in texts)
+
+
+def test_long_text_is_split_not_dropped():
+    text = "".join(f"the system shall poll interface {i} of every device, " for i in range(60))
+    seg = {"ref": "p.4", "section": "", "text": text}  # about 3,100 characters, no full stop
+    reqs = S.find_requirements([seg], "rfp.pdf", rows=True)
+    assert len(reqs) >= 2 and all(len(r["text"]) <= S.MAX_LEN for r in reqs)
+    assert sum(len(r["text"]) for r in reqs) > 3000
+    assert S._pieces("x" * 3200) == ["x" * 1500, "x" * 1500, "x" * 200]  # no space at all: hard cut
+
+
+def test_bid_process_clauses_are_not_technical():
+    cat = lambda t: S.category(t, bid_process=True)  # noqa: E731
+    assert cat("The offer should remain valid for a period of at least 90 days") == "Submission"
+    assert cat("L1 bidder will be selected based on the lowest quote") == "Submission"
+    assert cat("All self-certificates shall be signed by the authorised signatory") == "Submission"
+    assert cat("The Bidder will have to enter into an Integrity Pact with the buyer") == "Legal"
+    assert cat("The bidder shall not sub-contract any part of the work") == "Legal"
+    # a capability named by the bidder stays technical, and is ours
+    assert cat("The bidder shall configure SNMP polling for all switches") == "Technical"
+    assert S.scope_of("The bidder shall configure SNMP polling for all switches")["scope"] == "mine"
+    assert S.scope_of("L1 bidder will be selected", cat("L1 bidder will be selected"))["scope"] == "not_mine"
+    assert S.category("The offer should remain valid for 90 days") == "Technical"  # flag off: unchanged
+
+
+def test_flag_off_keeps_old_behaviour():
+    old = S.find_requirements(TABLE_PAGES, "rfp.pdf")
+    assert len(old) < len(S.find_requirements(TABLE_PAGES, "rfp.pdf", rows=True))
+    assert S.find_requirements([{"ref": "p.4", "section": "", "text": "the system shall poll " * 100}], "x") == []
