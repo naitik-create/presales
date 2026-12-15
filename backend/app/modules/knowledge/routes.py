@@ -548,7 +548,9 @@ def create_submitted(customer: str = Form(...), industry: str = Form(""), submit
     db.flush()
     files = []
     for d in documents:
-        f = save_file(db, d.file.read(), d.filename or "document", "submitted", cu.id, d.content_type or "")
+        if not d.filename:
+            continue  # browsers send an empty, unnamed file when nothing is chosen
+        f = save_file(db, d.file.read(), d.filename, "submitted", cu.id, d.content_type or "")
         files.append({"file_id": f.id, "name": f.original_name, "role": "document"})
     n = skipped = 0
     if compliance_sheet is not None and compliance_sheet.filename:

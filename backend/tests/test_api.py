@@ -174,3 +174,19 @@ def test_compliance_workbook_import(admin, client, db, monkeypatch):
     assert (r["pairs"], r["skipped"]) == (1, 1)
     assert post("", customer="B", tab="Second").status_code == 400  # everything is stored already
     assert post("", customer="C", tab="Nope").status_code == 400
+
+
+def test_past_rfp_saved_without_documents(admin, monkeypatch):
+    """The body a browser sends when the documents box is left empty: one part with no file name and no content."""
+    from app.ai import embeddings
+
+    monkeypatch.setattr(embeddings, "active_config", lambda db: None)
+    sheet = "Requirement,Compliance\nThe system shall discover devices using SNMP,Yes\n"
+    body = "".join(f"--B\r\nContent-Disposition: form-data; {head}\r\n\r\n{value}\r\n" for head, value in (
+        ('name="customer"', "A"),
+        ('name="compliance_sheet"; filename="past.csv"\r\nContent-Type: text/csv', sheet),
+        ('name="documents"; filename=""\r\nContent-Type: application/octet-stream', ""))) + "--B--\r\n"
+    r = admin.post("/api/knowledge/submitted", content=body.encode(),
+                   headers={**HEADERS, "Content-Type": "multipart/form-data; boundary=B"})
+    assert r.status_code == 200, r.text
+    assert r.json()["pairs"] == 1 and [f["role"] for f in r.json()["files"]] == ["compliance"]

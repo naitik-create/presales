@@ -120,6 +120,8 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
 ### Fixed
 - Submitted RFP repository: a long entry in the compliance column no longer fails the upload with "Internal server
   error", and a large import no longer holds up other users.
+- Submitted RFP repository: a past RFP can be saved without attaching RFP and response documents ("File type (none) is
+  not supported").
 
 ### Changed
 - RFP Documents tab: files upload as soon as they are chosen (no separate Upload button), and when **Analyse RFP** is
