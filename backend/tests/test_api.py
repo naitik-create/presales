@@ -190,3 +190,40 @@ def test_past_rfp_saved_without_documents(admin, monkeypatch):
                    headers={**HEADERS, "Content-Type": "multipart/form-data; boundary=B"})
     assert r.status_code == 200, r.text
     assert r.json()["pairs"] == 1 and [f["role"] for f in r.json()["files"]] == ["compliance"]
+
+
+def test_failed_step_keeps_the_workspace_and_is_tried_once(admin, db):
+    from app.models.core import Job
+    from app.models.rfp import RFPWorkspace
+    from app.modules.rfp.service import _rfp_failed
+
+    wid = admin.post("/api/rfp/workspaces", headers=HEADERS, json={"name": "Test bid", "products": ["ServiceOps"]}).json()["id"]
+    job = db.get(Job, admin.post(f"/api/rfp/workspaces/{wid}/agents/prebid/run", headers=HEADERS).json()["job_id"])
+    assert job.max_attempts == 1  # a failed answer is not paid for again
+    ws = db.get(RFPWorkspace, wid)
+    ws.status = "Awaiting Review"
+    _rfp_failed(db, job, "Failed")
+    assert ws.status == "Awaiting Review"
+    job.kind = "rfp.process"
+    _rfp_failed(db, job, "Failed")
+    assert ws.status == "Failed"
+
+
+def test_bid_parameters_from_the_rfp_text(admin, db):
+    from app.models.rfp import RFPDocument
+    from app.modules.rfp import playbook
+
+    wid = admin.post("/api/rfp/workspaces", headers=HEADERS, json={"name": "Test bid", "products": ["ServiceOps"]}).json()["id"]
+    up = admin.post(f"/api/rfp/workspaces/{wid}/documents", headers=HEADERS, data={"role": "rfp"},
+                    files={"files": ("rfp.txt", b"RFP for IT Service Management (ITSM)\n\nIT Technician for ITSM tool 60 users\n\nNodes 3500")})
+    assert up.status_code == 200, up.text
+    doc = db.query(RFPDocument).filter_by(workspace_id=wid).one()
+    doc.extracted = [{"ref": "p.1", "section": "", "text": "RFP for IT Service Management (ITSM)\nIT Technician for ITSM tool 60 users\nNodes 3500",
+                      "cells": []}]
+    db.commit()
+    path = f"/api/rfp/workspaces/{wid}/bid-parameters"
+    assert admin.get(path).json()["params"]["technicians"] == 0  # flag off
+    playbook.save_playbook(db, {"feature_flags": {"boq_from_rfp": True}})
+    db.commit()
+    out = admin.get(path).json()
+    assert (out["params"]["technicians"], out["params"]["assets"], out["sources"]["assets"]) == (60, 3500, "RFP p.1")

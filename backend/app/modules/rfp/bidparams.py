@@ -63,11 +63,16 @@ def _fact(analysis: dict, label_start: str) -> dict:
     return {}
 
 
-def prefill(*, customer: str, products: list[str], analysis: dict, scope: dict, sizing_inputs: list[dict]) -> dict:
-    """Best first guess for every field, with where each value came from."""
+def prefill(*, customer: str, products: list[str], analysis: dict, scope: dict, sizing_inputs: list[dict],
+            found: dict | None = None) -> dict:
+    """Best first guess for every field, with where each value came from. found: quantities.read_quantities() of the RFP
+    text; it fills what the architecture agent's sizing_inputs do not have."""
+    found = found or {}
+    have = {i["name"] for i in sizing_inputs or []}
+    sizing_inputs = [*(sizing_inputs or []), *(i for i in found.get("inputs") or [] if i["name"] not in have)]
     p = {n: _META[n][3] for n in NAMES}
     src: dict[str, str] = {n: "Default" for n in NAMES}
-    notes: list[str] = []
+    notes: list[str] = list(found.get("notes") or [])
 
     if customer:
         p["customer_name"], src["customer_name"] = customer, "Workspace customer"
@@ -83,6 +88,9 @@ def prefill(*, customer: str, products: list[str], analysis: dict, scope: dict, 
     elif prods == {"ServiceOps"}:
         p["product_line"] = "serviceops"
     src["product_line"] = "Motadata scope" if in_scope else "Workspace products"
+
+    if found.get("product_line"):  # the keyword scope credits shared words (reports, alerts) to both products
+        p["product_line"], src["product_line"] = found["product_line"], "RFP title"
 
     amc = _fact(analysis, "Warranty")
     m = re.search(r"(\d+)\s*(?:\(\w+\)\s*)?years?", amc.get("value", ""), re.I)
@@ -124,7 +132,8 @@ def prefill(*, customer: str, products: list[str], analysis: dict, scope: dict, 
     dr = vals.get("dr", {}).get("value", 0) >= 1
     p["architecture"] = "ha_dr" if ha and dr else "ha" if ha else "dr" if dr else "standalone"
     if ha or dr:
-        src["architecture"] = "RFP sizing inputs"
+        refs = [vals[k].get("ref", "") for k in ("ha", "dr") if vals.get(k, {}).get("value", 0) >= 1]
+        src["architecture"] = f"RFP {', '.join(dict.fromkeys(r for r in refs if r))}".strip()
     return {"params": p, "sources": src, "notes": notes,
             "sizing_inputs": [{k: i[k] for k in ("name", "value", "ref", "note")} for i in sizing_inputs or []]}
 

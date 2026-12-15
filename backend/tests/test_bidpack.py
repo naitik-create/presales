@@ -45,6 +45,12 @@ def test_finalise_prebid_ranks_dedupes_and_selects_top_ten():
     assert out["tender_format"]["found"] is False
 
 
+def test_prebid_prompt_asks_for_what_fits_the_output_limit():
+    from app.modules.rfp import agents
+    assert agents.PREBID_MAX == bidpack.TOP_N == 10
+    assert "only the 10 that matter most" in agents.PREBID_SYSTEM and "at most 25" not in agents.PREBID_SYSTEM
+
+
 def test_selected_queries_respects_user_choice_and_old_runs():
     out = {"queries": [_q(1, "a", selected=False), _q(2, "b", selected=True), _q(3, "c", selected=True)]}
     assert [q["query"] for q in bidpack.selected_queries(out)] == ["b", "c"]

@@ -6,6 +6,9 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
 ## Unreleased
 
 ### Added
+- RFP Intelligence: **Sizing and BOQ figures filled from the RFP text** (flag `feature_flags.boq_from_rfp`, off by
+  default). Technicians, assets, monitoring nodes, log / flow volumes, patch endpoints, HA and DR are read by rules,
+  each with its reference and the RFP's words; other figures are listed as notes to check. No AI.
 - Submitted RFP repository: **workbooks as the team keeps them** (flag `feature_flags.compliance_workbook`, off by
   default). One upload saves each tab as its own past RFP, with the customer editable per tab. Reads sheets with
   missing, split or repeated headings, merged answer cells and reference links; answers already stored are skipped; a
@@ -118,6 +121,8 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
   `docs/UBUNTU-INSTALL.md`.
 
 ### Fixed
+- Pre-bid queries no longer hit the AI output limit: the agent returns the 10 that matter most, with length limits.
+- A failed RFP step is not retried (and paid for) again, and no longer marks the whole workspace as Failed.
 - Submitted RFP repository: a long entry in the compliance column no longer fails the upload with "Internal server
   error", and a large import no longer holds up other users.
 - Submitted RFP repository: a past RFP can be saved without attaching RFP and response documents ("File type (none) is

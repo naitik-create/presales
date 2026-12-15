@@ -244,13 +244,15 @@ def key_text(db: Session, ws: RFPWorkspace) -> str:
     return smartscan.key_passages([(d.name, _lines(d)) for d in docs])
 
 
-def compliance_digest(db: Session, ws: RFPWorkspace) -> str:
+def compliance_digest(db: Session, ws: RFPWorkspace, statuses: tuple[str, ...] = ()) -> str:
+    """One line per requirement with its answer; statuses limits it to those answers."""
     rows = db.execute(select(RFPRequirement, RFPComplianceResponse)
                       .outerjoin(RFPComplianceResponse, RFPComplianceResponse.requirement_id == RFPRequirement.id)
                       .where(RFPRequirement.workspace_id == ws.id, RFPRequirement.active.is_(True))
                       .order_by(RFPRequirement.id)).all()
     return "\n".join(f"{r.number} [{r.source_ref}] {r.text[:300]} => {c.status if c else 'pending'}"
-                     + (f" ({c.validation_remarks[:150]})" if c and c.validation_remarks else "") for r, c in rows)
+                     + (f" ({c.validation_remarks[:150]})" if c and c.validation_remarks else "") for r, c in rows
+                     if not statuses or (c and c.status in statuses))
 
 
 SCOPE_BATCH = 150  # requirements per scope call, so the matrix fits the output limit
@@ -365,7 +367,9 @@ def run_doc_agent(db: Session, ws: RFPWorkspace, key: str, job: Job) -> dict:
     parts = [key_text(db, ws)] if key in KEY_PASSAGE_AGENTS else full_text(db, ws)
     extra = ""
     if key in ("risk", "synopsis", "pqtq", "prebid", "boq"):
-        extra += f"\n<compliance_answers>\n{compliance_digest(db, ws)}\n</compliance_answers>"
+        # Pre-bid queries only need the requirements we cannot meet; the RFP text itself is already there.
+        only = ("Non-Compliant", "Partially Compliant") if key == "prebid" else ()
+        extra += f"\n<compliance_answers>\n{compliance_digest(db, ws, only)}\n</compliance_answers>"
     hits = []
     if uses_kb:
         allowed = set(db.scalars(select(KnowledgeSection.key)))
@@ -379,6 +383,10 @@ def run_doc_agent(db: Session, ws: RFPWorkspace, key: str, job: Job) -> dict:
     if key == "architecture":
         names = required_inputs(list(db.scalars(select(SizingRule).where(SizingRule.active.is_(True)))))
         sys += f"\nSizing input names: {', '.join(names) or '(none configured)'}."
+    if key == "prebid":
+        limit = min(A.PREBID_MAX, playbook.load_playbook(db).output_rules.prebid_max)
+        if limit < A.PREBID_MAX:
+            sys += f"\nReturn at most {limit} queries."
     merged: dict = {}
     for part in parts:
         out = ai.call(db, agent_key, system=sys, user=part + extra, schema=schema, user_id=job.created_by,
@@ -569,7 +577,8 @@ def corrigendum(db: Session, job: Job, ctx: JobContext) -> dict:
 def _rfp_failed(db: Session, job: Job, status: str) -> None:
     ws = db.get(RFPWorkspace, job.payload.get("workspace_id"))
     if ws:
-        ws.status = "Failed" if status == "Failed" else "Cancelled"
+        if job.kind != "rfp.agent":  # one optional step failed: the analysis and the other steps still stand
+            ws.status = "Failed" if status == "Failed" else "Cancelled"
         if job.created_by:
             notify(db, job.created_by, "rfp_failed", f"RFP job {status.lower()}: {ws.name}",
                    (job.error or "").split("\n")[0][:300], f"/rfp/{ws.id}")

@@ -22,7 +22,7 @@ from app.models.rfp import (RFPAgentRun, RFPComplianceResponse, RFPDocument, RFP
                             RFPWorkspace)
 from app.modules.knowledge.routes import add_pairs
 from app.modules.rfp import agents as A
-from app.modules.rfp import bidparams, boq_client, chat, exports, hwsizing, playbook, stages, workflow
+from app.modules.rfp import bidparams, boq_client, chat, exports, hwsizing, playbook, quantities, stages, workflow
 from app.modules.rfp.service import compliance_digest, workspace_cost
 from app.parsing.extract import docx_to_pdf, extract
 
@@ -134,14 +134,14 @@ def download_document(did: int, cu: CurrentUser = Depends(require("rfp.view")), 
                     headers={"Content-Disposition": f'attachment; filename="{f.original_name}"'})
 
 
-def _enqueue_rfp(db: Session, kind: str, ws: RFPWorkspace, cu: CurrentUser, **payload) -> Job:
+def _enqueue_rfp(db: Session, kind: str, ws: RFPWorkspace, cu: CurrentUser, max_attempts: int | None = None, **payload) -> Job:
     running = db.scalar(select(Job).where(Job.ref_type == "rfp_workspace", Job.ref_id == ws.id,
                                           Job.status.in_(["Queued", "Processing"])))
     if running:
         raise HTTPException(400, "A job is already queued or running for this workspace")
     try:
         job = enqueue(db, kind, {"workspace_id": ws.id, **payload}, user_id=cu.id, queue="rfp",
-                      ref_type="rfp_workspace", ref_id=ws.id)
+                      ref_type="rfp_workspace", ref_id=ws.id, max_attempts=max_attempts)
     except QueueFull as e:
         raise HTTPException(429, str(e)) from e
     if kind in ("rfp.process", "rfp.corrigendum"):
@@ -181,7 +181,9 @@ def rerun(wid: int, agent: str, body: dict | None = None, cu: CurrentUser = Depe
     ws = _ws(db, wid)
     if agent not in (*A.DOC_AGENTS, "compliance"):
         raise HTTPException(404, "Unknown agent")
-    job = _enqueue_rfp(db, "rfp.agent", ws, cu, agent=agent, requirement_ids=(body or {}).get("requirement_ids"))
+    # One attempt: API outages are already retried inside the AI call, and repeating a failed answer only costs again.
+    job = _enqueue_rfp(db, "rfp.agent", ws, cu, max_attempts=None if agent == "compliance" else 1, agent=agent,
+                       requirement_ids=(body or {}).get("requirement_ids"))
     audit(db, cu.user, "rfp.agent_rerun", "rfp_workspace", wid, agent=agent)
     db.commit()
     return {"job_id": job.id}
@@ -557,8 +559,13 @@ def _prefilled(db: Session, ws: RFPWorkspace) -> dict:
     customer = db.get(CustomerContext, ws.customer_id).name if ws.customer_id else ""
     arch = runs.get("architecture") or {}
     inputs = (arch.get("motadata_sizing") or {}).get("inputs") or hwsizing.clean_inputs(arch.get("motadata_inputs") or [])
+    found = None
+    if playbook.flag(playbook.load_playbook(db), "boq_from_rfp"):
+        docs = db.scalars(select(RFPDocument).where(RFPDocument.workspace_id == ws.id, RFPDocument.role.in_(["rfp", "corrigendum"]))
+                          .order_by(RFPDocument.id)).all()
+        found = quantities.read_quantities([s for d in docs for s in d.extracted or []])
     return bidparams.prefill(customer=customer, products=ws.products or [], analysis=runs.get("analysis") or {},
-                             scope=runs.get("scope") or {}, sizing_inputs=inputs)
+                             scope=runs.get("scope") or {}, sizing_inputs=inputs, found=found)
 
 
 def _params_out(db: Session, ws: RFPWorkspace, run: RFPAgentRun | None) -> dict:

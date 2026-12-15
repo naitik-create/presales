@@ -92,6 +92,7 @@ BOQ_SYSTEM = "List the Motadata modules, licence metrics and quantities this RFP
 SYNOPSIS_SCHEMA = _obj({"overview": S, "major_requirements": SA, "compliance_position": S, "significant_risks": SA})
 SYNOPSIS_SYSTEM = "Write a short management overview of this RFP: scope, major requirements, Motadata's compliance position and significant risks."
 
+PREBID_MAX = 10
 PREBID_SCHEMA = _obj({
     "tender_format": _obj({
         "found": {"type": "boolean"}, "ref": S, "instructions": S,
@@ -112,11 +113,12 @@ ServiceOps) and its bidding partner.
 
 2. Queries. Raise queries where a clause is unclear, contradictory, restrictive, appears to favour one vendor, sets
    eligibility or OEM conditions a mid-size Indian OEM may not meet, leaves quantities or sizing open, or carries
-   uncapped penalties or one-sided commercial terms. Return at most 25, ranked: rank 1 is the query with the biggest
-   effect on Motadata's ability to bid and win. The top 10 are what the team will normally submit, so make them count.
-   For each: document, section, page and clause number as printed; clause_text quoted exactly; query written politely
-   and specifically as the bidder would submit it; suggested_change is the wording or relaxation the bidder asks for
-   (empty if it is a pure clarification); reason is internal and explains why the query matters to Motadata.
+   uncapped penalties or one-sided commercial terms. Return only the {PREBID_MAX} that matter most, ranked: rank 1 is the
+   query with the biggest effect on Motadata's ability to bid and win. Combine points on the same clause in one query.
+   For each: document, section, page and clause number as printed; clause_text is the exact words at issue, at most 50
+   words (not the whole clause); query is at most 80 words, polite and specific, as the bidder would submit it;
+   suggested_change is the wording or relaxation the bidder asks for, at most 40 words (empty if it is a pure
+   clarification); reason is internal, at most 30 words: why the query matters to Motadata.
    ref combines document, page and clause for display.
 
 3. Past queries. past_prebid_queries (when supplied) are queries raised in earlier tenders and the authority's

@@ -15,7 +15,8 @@ SETTING_KEY = "bid_playbook"
 PREFIX_BUDGET = 6000  # characters (about 1,500 tokens)
 PLACEHOLDER = "REPLACE WITH"
 DEFAULT_FLAGS = {"playbook_prompts": False, "section_scope": False, "evidence_compliance": False,
-                 "regex_synopsis": False, "requirement_rows": False, "compliance_workbook": False}
+                 "regex_synopsis": False, "requirement_rows": False, "compliance_workbook": False,
+                 "boq_from_rfp": False}
 NO_EVIDENCE_STATUS = "Needs Product Validation"
 
 
