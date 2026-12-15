@@ -135,3 +135,42 @@ def test_spec_intelligence_removed(admin):
     assert admin.get("/api/spec/packs").status_code == 404
     agents = [a["agent_key"] for a in admin.get("/api/admin/ai/agents").json()]
     assert "clause_tailoring" not in agents and "clause_compliance" not in agents
+
+def test_compliance_workbook_import(admin, client, db, monkeypatch):
+    import io
+
+    from openpyxl import Workbook
+
+    from app.ai import embeddings
+    from app.modules.rfp import playbook
+
+    monkeypatch.setattr(embeddings, "active_config", lambda db: None)  # no search model in tests
+    wb = Workbook()
+    wb.active.title = "First"
+    long = "We support the listed algorithms as described in the annexure"
+    for name, rows in (("First", [["The system shall discover devices using SNMP", "Yes"], ["The system shall encrypt stored data", long]]),
+                       ("Second", [["The system shall discover devices using SNMP", "Yes"], ["The system shall export reports", "Yes"]])):
+        ws = wb[name] if name in wb.sheetnames else wb.create_sheet(name)
+        for row in [["Requirement", "Compliance"], *rows]:
+            ws.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    def post(path, **data):
+        return admin.post(f"/api/knowledge/submitted{path}", headers=HEADERS, data=data,
+                          files={"compliance_sheet": ("past.xlsx", buf.getvalue())})
+
+    # flag off: one entry for the workbook; a long compliance entry is cut, not an error
+    assert "tabs" not in post("/preview").json()
+    r = post("", customer="All", held_back_for_testing="true")
+    assert r.status_code == 200 and r.json()["pairs"] == 4
+
+    playbook.save_playbook(db, {"feature_flags": {"compliance_workbook": True}})
+    db.commit()
+    assert [(t["tab"], t["pairs"], t["stored"], t["to_check"]) for t in post("/preview").json()["tabs"]] == [
+        ("First", 2, 0, 1), ("Second", 2, 0, 0)]
+    assert post("", customer="A", tab="First").json()["pairs"] == 2
+    r = post("", customer="B", tab="Second").json()
+    assert (r["pairs"], r["skipped"]) == (1, 1)
+    assert post("", customer="B", tab="Second").status_code == 400  # everything is stored already
+    assert post("", customer="C", tab="Nope").status_code == 400

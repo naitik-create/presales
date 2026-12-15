@@ -6,6 +6,10 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
 ## Unreleased
 
 ### Added
+- Submitted RFP repository: **workbooks as the team keeps them** (flag `feature_flags.compliance_workbook`, off by
+  default). One upload saves each tab as its own past RFP, with the customer editable per tab. Reads sheets with
+  missing, split or repeated headings, merged answer cells and reference links; answers already stored are skipped; a
+  "Yes" with a note ("third party", "not in scope") is marked To be checked instead of Compliant.
 - Knowledge Hub: **Bid playbook** tab. The bid team's standing facts and rules (capability gaps, OEM qualification
   facts, mandatory notes, output rules) are kept as validated JSON, and each RFP AI step reads a short summary of them
   when the flag `feature_flags.playbook_prompts` is on (off by default). Contact details are never sent to the AI.
@@ -112,6 +116,10 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
   nightly backup), `update.sh` (backup, pull or check out a release, reinstall, migrate, restart), `backup.sh` and
   `restore.sh` (also restores Windows laptop backups and can carry over the API-key encryption key), and
   `docs/UBUNTU-INSTALL.md`.
+
+### Fixed
+- Submitted RFP repository: a long entry in the compliance column no longer fails the upload with "Internal server
+  error", and a large import no longer holds up other users.
 
 ### Changed
 - RFP Documents tab: files upload as soon as they are chosen (no separate Upload button), and when **Analyse RFP** is

@@ -85,6 +85,13 @@ function Submitted() {
   const [check, setCheck] = useState<any | null>(null);
   const [saved, setSaved] = useState("");
   const [saving, setSaving] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [progress, setProgress] = useState("");
+  // Workbooks with one past RFP per tab: which tabs to save and the customer for each.
+  const [tabs, setTabs] = useState<{ tab: string; customer: string; on: boolean; pairs: number; stored: number; to_check: number; unanswered: number; done?: string }[]>([]);
+  const perTab = tabs.length > 1;
+  const chosen = tabs.filter((t) => t.on && !t.done);
+  const setTab = (i: number, v: object) => setTabs((ts) => ts.map((t, j) => (j === i ? { ...t, ...v } : t)));
   const [picked, setPicked] = useState<number[]>([]);
   const [deleting, setDeleting] = useState(false);
   const rows = data || [];
@@ -105,17 +112,44 @@ function Submitted() {
     setError(""); setSaved(""); setSaving(true);
     try {
       const r = await api.upload("/knowledge/submitted", form);
-      reload(); setCheck(null);
+      reload(); setCheck(null); setTabs([]);
       if (another) { el.reset(); setSaved(`Saved ${r.customer}: ${r.pairs} answers. Add the next one.`); }
       else { setOpen(false); setSaved(""); }
     } catch (e) { setError((e as Error).message); }
     finally { setSaving(false); }
   }
+  async function uploadTabs(form: FormData) {
+    if (saving || !chosen.length) return;
+    setError(""); setSaved("");
+    if (chosen.some((t) => !t.customer.trim())) { setError("Enter a customer for every ticked tab."); return; }
+    setSaving(true);
+    let total = 0, count = 0;
+    const failed: string[] = [];
+    for (let i = 0; i < tabs.length; i++) {  // one request per tab: each is saved on its own, whatever happens to the rest
+      const t = tabs[i];
+      if (!t.on || t.done) continue;
+      setProgress(`Saving ${++count} of ${chosen.length}: ${t.customer} (${t.pairs - t.stored} answers)`);
+      form.set("tab", t.tab); form.set("customer", t.customer.trim()); form.delete("title");
+      try {
+        const r = await api.upload("/knowledge/submitted", form);
+        total += r.pairs; setTab(i, { done: `${r.pairs} saved` });
+      } catch (e) { failed.push(`${t.tab}: ${(e as Error).message}`); }
+    }
+    setProgress(""); setSaving(false); reload();
+    if (total) setSaved(`${count - failed.length} past RFP${count - failed.length === 1 ? "" : "s"} saved with ${total} answers.`);
+    if (failed.length) setError(`Not saved: ${failed.join(" | ")}. The other tabs are saved; correct these and save again.`);
+  }
   async function preview(f: File | undefined) {
-    setCheck(null);
+    setCheck(null); setTabs([]); setSaved(""); setError("");
     if (!f) return;
     const fd = new FormData(); fd.set("compliance_sheet", f);
-    try { setCheck(await api.upload("/knowledge/submitted/preview", fd)); } catch (e) { setError((e as Error).message); }
+    setReading(true);
+    try {
+      const c = await api.upload("/knowledge/submitted/preview", fd);
+      setCheck(c);
+      setTabs((c.tabs || []).filter((t: any) => t.pairs).map((t: any) => ({ ...t, on: t.stored < t.pairs })));
+    } catch (e) { setError((e as Error).message); }
+    finally { setReading(false); }
   }
   return (
     <>
@@ -149,24 +183,41 @@ function Submitted() {
           ))}
         </Table>
       )}
-      <Modal open={open} title="Add past RFP" onClose={() => { if (!saving) { setOpen(false); setCheck(null); setSaved(""); setError(""); } }}>
+      <Modal open={open} title="Add past RFP" onClose={() => { if (!saving) { setOpen(false); setCheck(null); setTabs([]); setSaved(""); setError(""); } }} wide={perTab}>
         <form className="flex flex-col gap-4" onSubmit={(e) => {
           e.preventDefault();
+          if (perTab) { uploadTabs(new FormData(e.currentTarget)); return; }
           const another = (e.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "another";
           upload(new FormData(e.currentTarget), another, e.currentTarget);
         }}>
           {error && <Alert tone="error">{error}</Alert>}
           {saved && <Alert tone="success">{saved}</Alert>}
           <div className="grid grid-cols-2 gap-4">
-            <Field label="Customer"><Input name="customer" required /></Field>
+            {!perTab && <Field label="Customer"><Input name="customer" required /></Field>}
             <Field label="Industry"><Input name="industry" /></Field>
             <Field label="Submitted on"><Input name="submitted_on" type="date" /></Field>
             <Field label="Product version"><Input name="product_version" /></Field>
           </div>
-          <Field label="Title"><Input name="title" /></Field>
-          <Field label="Compliance sheet (Excel, CSV, or Word with a table)" hint="Stored as requirement and response pairs, each searchable on its own. PDF cannot be read into pairs.">
+          {!perTab && <Field label="Title"><Input name="title" /></Field>}
+          <Field label="Compliance sheet (Excel, CSV, or Word with a table)" hint="Up to 100 MB. A workbook can hold several past RFPs, one per tab. PDF cannot be read into pairs.">
             <input type="file" name="compliance_sheet" accept=".xlsx,.xls,.csv,.docx" onChange={(e) => preview(e.target.files?.[0])} /></Field>
-          {check && (check.pairs ? (
+          {reading && <span className="flex items-center gap-2 text-sm text-muted"><Spinner /> Reading the sheet</span>}
+          {perTab && (
+            <div className="flex flex-col gap-2 text-sm">
+              <Alert>This workbook has {tabs.length} tabs with answers. Each ticked tab is saved as its own past RFP. Check the customer names.</Alert>
+              <Table head={["Save", "Tab", "Customer", "New answers", "Notes"]}>{tabs.map((t, i) => (
+                <tr key={t.tab}>
+                  <td><Checkbox label={`Save ${t.tab}`} checked={t.on} disabled={saving || !!t.done} onChange={(on) => setTab(i, { on })} /></td>
+                  <td>{t.tab}</td>
+                  <td className="min-w-56"><Input aria-label={`Customer for ${t.tab}`} value={t.customer} disabled={saving || !!t.done} placeholder="Customer name"
+                    onChange={(e) => setTab(i, { customer: e.target.value })} /></td>
+                  <td>{t.pairs - t.stored}</td>
+                  <td className="min-w-48 text-xs text-muted">{t.done ? <Badge tone="success">{t.done}</Badge> : [
+                    t.stored ? `${t.stored} already stored, skipped` : "", t.to_check ? `${t.to_check} with a note, marked To be checked` : "",
+                    t.unanswered ? `${t.unanswered} without an answer, left out` : ""].filter(Boolean).join("; ")}</td>
+                </tr>))}</Table>
+            </div>)}
+          {!perTab && check && (check.pairs ? (
             <div className="flex flex-col gap-2 text-sm">
               <Alert tone="success">{check.pairs} requirement and answer pairs will be imported. Check the columns:</Alert>
               {check.columns.map((c: any, i: number) => (
@@ -179,9 +230,10 @@ function Submitted() {
             : <Alert tone="warning">No pairs found. The sheet needs a header row with a requirement / specification column and a compliance column.</Alert>)}
           <Field label="RFP and response documents"><input type="file" name="documents" multiple /></Field>
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="held_back_for_testing" value="true" /> Hold back for testing (not used for answers)</label>
-          <div className="flex items-center gap-2"><Button variant="primary" type="submit" value="close" loading={saving}>Save</Button>
-            <Button type="submit" value="another" disabled={saving}>Save and add another</Button>
-            {saving && <span className="text-sm text-muted">Saving and indexing the answers. A large sheet takes a minute.</span>}</div>
+          <div className="flex items-center gap-2"><Button variant="primary" type="submit" value="close" loading={saving} disabled={reading || (perTab && !chosen.length)}>
+              {perTab ? `Save ${chosen.length} past RFP${chosen.length === 1 ? "" : "s"}` : "Save"}</Button>
+            {!perTab && <Button type="submit" value="another" disabled={saving || reading}>Save and add another</Button>}
+            {saving && <span className="text-sm text-muted">{progress || "Saving and indexing the answers. A large sheet takes a minute."}</span>}</div>
         </form>
       </Modal>
       <Modal open={!!view} title={detail.data ? `${detail.data.customer} · ${fmtDate(detail.data.submitted_on)}` : "Submitted RFP"} onClose={() => setView(null)} wide>

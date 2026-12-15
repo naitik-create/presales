@@ -20,9 +20,11 @@ from app.db import get_db, utcnow
 from app.models.core import Job, Permission, Role, StoredFile
 from app.models.knowledge import (DocumentChunk, DocumentVersion, KnowledgeSection, KnowledgeSource, SourceApproval,
                                   SubmittedRequirementResponse, SubmittedRFP)
-from app.modules.knowledge import prebid_sheet, site_sync, sites
+from app.modules.knowledge import prebid_sheet, site_sync, sites, workbook_sheet
 from app.modules.knowledge.compliance_sheet import parse_compliance_sheet, preview_compliance_sheet
 from app.modules.knowledge.service import domain_allowed, section_stats
+from app.modules.rfp import playbook
+from app.modules.rfp.smartscan import status_from_past
 from app.parsing.extract import ExtractionError, extract
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
@@ -472,13 +474,50 @@ async def import_prebid(customer: str = Form(...), tender: str = Form(""), date_
 
 
 @router.post("/submitted/preview")
-async def preview_submitted(compliance_sheet: UploadFile = File(...), cu: CurrentUser = Depends(require("submitted.upload"))):
-    """Check a past compliance sheet before importing: detected columns, number of rows, a sample."""
-    data = await compliance_sheet.read()
+def preview_submitted(compliance_sheet: UploadFile = File(...), cu: CurrentUser = Depends(require("submitted.upload")),
+                      db: Session = Depends(get_db)):
+    """Check a past compliance sheet before importing: detected columns, number of rows, a sample. With the flag
+    compliance_workbook also "tabs": what each tab holds, so each can be saved as its own past RFP."""
+    data = compliance_sheet.file.read()
+    name = compliance_sheet.filename or "sheet.xlsx"
+    if not _workbook_import(db):
+        try:
+            return preview_compliance_sheet(data, name)
+        except ExtractionError as e:
+            raise HTTPException(400, str(e))
+    tabs = _read_tabs(data, name)
+    stored = _stored_answers(db)
+    pairs = [p for t in tabs for p in t["pairs"]]
+    return {"columns": [c for t in tabs for c in t["columns"]], "pairs": len(pairs), "sample": pairs[:5],
+            "tabs": [{"tab": t["sheet"], "customer": workbook_sheet.customer_from_tab(t["sheet"]), "pairs": len(t["pairs"]),
+                      "stored": sum(_answer_key(p) in stored for p in t["pairs"]),
+                      "to_check": sum(p["status"].startswith(workbook_sheet.CHECK) for p in t["pairs"]),
+                      "unanswered": t["unanswered"], "columns": t["columns"], "sample": t["pairs"][:3]} for t in tabs]}
+
+
+def _workbook_import(db: Session) -> bool:
+    return playbook.flag(playbook.load_playbook(db), "compliance_workbook")
+
+
+def _read_tabs(data: bytes, name: str) -> list[dict]:
     try:
-        return preview_compliance_sheet(data, compliance_sheet.filename or "sheet.xlsx")
+        return workbook_sheet.read_workbook(data, name)
     except ExtractionError as e:
         raise HTTPException(400, str(e))
+    except (zipfile.BadZipFile, KeyError, ValueError):
+        raise HTTPException(400, f"{name} could not be read. Open it in Excel and save it again as .xlsx.")
+
+
+def _answer_key(p: dict) -> tuple[str, str]:
+    return workbook_sheet.norm(p["requirement"]), status_from_past(p["status"], p["response"])
+
+
+def _stored_answers(db: Session) -> set[tuple[str, str]]:
+    """Requirement and status of every past answer in use (entries held back for testing do not count)."""
+    P = SubmittedRequirementResponse
+    return {_answer_key({"requirement": q, "status": s, "response": r}) for q, s, r in db.execute(
+        select(P.requirement, P.status, P.response).join(SubmittedRFP, SubmittedRFP.id == P.submitted_rfp_id)
+        .where(SubmittedRFP.held_back_for_testing.is_(False)))}
 
 
 # ---------- Submitted RFP repository (§6.4) ----------
@@ -496,28 +535,44 @@ def list_submitted(cu: CurrentUser = Depends(require("submitted.view")), db: Ses
 
 
 @router.post("/submitted")
-async def create_submitted(customer: str = Form(...), industry: str = Form(""), submitted_on: date | None = Form(None),
-                           product_version: str = Form(""), title: str = Form(""), held_back_for_testing: bool = Form(False),
-                           compliance_sheet: UploadFile | None = File(None), documents: list[UploadFile] = File(default=[]),
-                           cu: CurrentUser = Depends(require("submitted.upload")), db: Session = Depends(get_db)):
+def create_submitted(customer: str = Form(...), industry: str = Form(""), submitted_on: date | None = Form(None),
+                     product_version: str = Form(""), title: str = Form(""), held_back_for_testing: bool = Form(False),
+                     tab: str = Form(""), compliance_sheet: UploadFile | None = File(None),
+                     documents: list[UploadFile] = File(default=[]),
+                     cu: CurrentUser = Depends(require("submitted.upload")), db: Session = Depends(get_db)):
+    """tab: import only this tab of the workbook (flag compliance_workbook). Not async: reading and indexing a large
+    sheet takes a minute and must not hold up other users' requests."""
     r = SubmittedRFP(customer=customer, industry=industry, submitted_on=submitted_on, product_version=product_version,
                      title=title or customer, held_back_for_testing=held_back_for_testing, created_by=cu.id, file_ids=[])
     db.add(r)
     db.flush()
     files = []
     for d in documents:
-        f = save_file(db, await d.read(), d.filename or "document", "submitted", cu.id, d.content_type or "")
+        f = save_file(db, d.file.read(), d.filename or "document", "submitted", cu.id, d.content_type or "")
         files.append({"file_id": f.id, "name": f.original_name, "role": "document"})
-    n = 0
+    n = skipped = 0
     if compliance_sheet is not None and compliance_sheet.filename:
-        data = await compliance_sheet.read()
+        data = compliance_sheet.file.read()
         f = save_file(db, data, compliance_sheet.filename, "submitted", cu.id, compliance_sheet.content_type or "")
         files.append({"file_id": f.id, "name": f.original_name, "role": "compliance"})
-        n = add_pairs(db, r.id, parse_compliance_sheet(data, f.original_name))
+        if _workbook_import(db):
+            tabs = [t for t in _read_tabs(data, f.original_name) if not tab or t["sheet"] == tab]
+            if not tabs:
+                raise HTTPException(400, f"The workbook has no tab named {tab}")
+            pairs = [p for t in tabs for p in t["pairs"]]
+            # The same answer twice only crowds out other past answers. A test set is kept whole.
+            stored = set() if held_back_for_testing else _stored_answers(db)
+            new = [p for p in pairs if _answer_key(p) not in stored]
+            skipped = len(pairs) - len(new)
+            if pairs and not new:
+                raise HTTPException(400, f"All {len(pairs)} answers are already in the repository. Nothing was added.")
+        else:
+            new = parse_compliance_sheet(data, f.original_name)
+        n = add_pairs(db, r.id, new)
     r.file_ids = files
     audit(db, cu.user, "submitted.created", "submitted_rfp", r.id, customer=customer, pairs=n, held_back=held_back_for_testing)
     db.commit()
-    return _submitted_out(r, n)
+    return {**_submitted_out(r, n), "skipped": skipped}
 
 
 def add_pairs(db: Session, submitted_id: int, pairs: list[dict]) -> int:
@@ -525,8 +580,9 @@ def add_pairs(db: Session, submitted_id: int, pairs: list[dict]) -> int:
     vecs = embeddings.embed(cfg, [p["requirement"] for p in pairs]) if cfg and pairs else [None] * len(pairs)
     for p, v in zip(pairs, vecs):
         db.add(SubmittedRequirementResponse(submitted_rfp_id=submitted_id, requirement=p["requirement"],
-                                            status=p.get("status", ""), response=p.get("response", ""),
-                                            reference=p.get("reference", ""), embedding=v,
+                                            status=p.get("status", "")[:workbook_sheet.STATUS_MAX],
+                                            response=p.get("response", ""),
+                                            reference=p.get("reference", "")[:workbook_sheet.REFERENCE_MAX], embedding=v,
                                             embedding_model=cfg.model_name if cfg else ""))
     return len(pairs)
 
