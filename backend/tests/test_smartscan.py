@@ -149,3 +149,13 @@ def test_flag_off_keeps_old_behaviour():
     old = S.find_requirements(TABLE_PAGES, "rfp.pdf")
     assert len(old) < len(S.find_requirements(TABLE_PAGES, "rfp.pdf", rows=True))
     assert S.find_requirements([{"ref": "p.4", "section": "", "text": "the system shall poll " * 100}], "x") == []
+
+
+def test_related_past_answer_is_only_a_pointer():
+    scope = {"scope": "mine", "reason": "", "module": "", "product": ""}
+    past = {"id": "P1", "pair_id": 1, "customer": "Past bid", "submitted_on": "", "product_version": "", "requirement": "Show custom dashboards",
+            "status": "Compliant", "response": "Yes, complied", "score": 0.80, "ratio": 0.4}
+    out = S.answer_from_match("none", past, scope)
+    assert out["status"] == "Needs Product Validation" and out["response"] == "" and out["sources"] == []
+    assert "80% similar, not the same" in out["validation_remarks"] and "Show custom dashboards" in out["validation_remarks"]
+    assert "Closest" not in S.answer_from_match("none", {**past, "score": 0.7}, scope)["validation_remarks"]

@@ -22,7 +22,7 @@ from app.models.rfp import (RFPAgentRun, RFPComplianceResponse, RFPDocument, RFP
                             RFPWorkspace)
 from app.modules.knowledge.routes import add_pairs
 from app.modules.rfp import agents as A
-from app.modules.rfp import bidparams, boq_client, chat, exports, hwsizing, playbook, quantities, stages, workflow
+from app.modules.rfp import aimode, bidparams, boq_client, chat, exports, hwsizing, playbook, quantities, stages, workflow
 from app.modules.rfp.service import compliance_digest, workspace_cost
 from app.parsing.extract import docx_to_pdf, extract
 
@@ -55,6 +55,7 @@ class WorkspaceIn(BaseModel):
     product_version: str = ""
     products: list[str] = ["ObserveOps", "ServiceOps"]
     due_date: date | None = None
+    mode: str = aimode.AI  # ai | no_ai (flag no_ai_mode)
 
 
 @router.get("/workspaces")
@@ -66,9 +67,13 @@ def list_workspaces(cu: CurrentUser = Depends(require("rfp.view")), db: Session 
 
 @router.post("/workspaces")
 def create_workspace(body: WorkspaceIn, cu: CurrentUser = Depends(require("rfp.create")), db: Session = Depends(get_db)):
-    ws = RFPWorkspace(**body.model_dump(), created_by=cu.id)
+    if body.mode not in aimode.MODES:
+        raise HTTPException(400, "Choose AI mode or No AI mode")
+    ws = RFPWorkspace(**body.model_dump(exclude={"mode"}), created_by=cu.id)
     db.add(ws)
     db.flush()
+    if body.mode != aimode.AI:
+        aimode.put(db, ws, body.mode, _who(cu))
     audit(db, cu.user, "rfp.workspace_created", "rfp_workspace", ws.id, name=ws.name)
     db.commit()
     return {"id": ws.id}
@@ -83,7 +88,7 @@ def get_workspace(wid: int, cu: CurrentUser = Depends(require("rfp.view")), db: 
                              .join(RFPRequirement, RFPRequirement.id == RFPComplianceResponse.requirement_id)
                              .where(RFPRequirement.workspace_id == wid, RFPRequirement.active.is_(True))
                              .group_by(RFPComplianceResponse.status)).all())
-    return {**ws_out(db, ws, customer),
+    return {**ws_out(db, ws, customer), "mode": aimode.get(db, wid), "mode_choice": aimode.available(db),
             "documents": [{"id": d.id, "name": d.name, "role": d.role, "revision": d.revision, "status": d.status,
                            "used_ocr": d.used_ocr, "segments": len(d.extracted or []), "uploaded_at": d.uploaded_at} for d in docs],
             "status_counts": counts}
@@ -98,6 +103,32 @@ def update_workspace(wid: int, body: dict, cu: CurrentUser = Depends(require("rf
     audit(db, cu.user, "rfp.workspace_updated", "rfp_workspace", ws.id, **{k: str(v) for k, v in body.items()})
     db.commit()
     return {"ok": True}
+
+
+class ModeIn(BaseModel):
+    mode: str
+
+
+@router.put("/workspaces/{wid}/mode")
+def set_mode(wid: int, body: ModeIn, cu: CurrentUser = Depends(require("rfp.edit")), db: Session = Depends(get_db)):
+    """AI mode or No AI mode for this RFP. What was made before stays; only later runs change."""
+    ws = _ws(db, wid)
+    if not aimode.available(db):
+        raise HTTPException(400, "No AI mode is not switched on")
+    if db.scalar(select(Job.id).where(Job.ref_type == "rfp_workspace", Job.ref_id == wid, Job.status.in_(["Queued", "Processing"]))):
+        raise HTTPException(400, "Wait for the running job to finish, then change the mode")
+    try:
+        aimode.put(db, ws, body.mode, _who(cu))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    audit(db, cu.user, "rfp.mode_changed", "rfp_workspace", wid, mode=body.mode)
+    db.commit()
+    return {"mode": aimode.get(db, wid)}
+
+
+def _need_ai(db: Session, wid: int) -> None:
+    if aimode.no_ai(db, wid):
+        raise HTTPException(400, aimode.BLOCKED)
 
 
 @router.post("/workspaces/{wid}/documents")
@@ -179,8 +210,10 @@ def process_corrigendum(wid: int, mode: str = "corrigendum", cu: CurrentUser = D
 @router.post("/workspaces/{wid}/agents/{agent}/run")
 def rerun(wid: int, agent: str, body: dict | None = None, cu: CurrentUser = Depends(require("rfp.edit")), db: Session = Depends(get_db)):
     ws = _ws(db, wid)
-    if agent not in (*A.DOC_AGENTS, "compliance"):
+    if agent not in (*A.DOC_AGENTS, "compliance", "match"):
         raise HTTPException(404, "Unknown agent")
+    if agent not in aimode.RULE_STEPS:
+        _need_ai(db, wid)
     # One attempt: API outages are already retried inside the AI call, and repeating a failed answer only costs again.
     job = _enqueue_rfp(db, "rfp.agent", ws, cu, max_attempts=None if agent == "compliance" else 1, agent=agent,
                        requirement_ids=(body or {}).get("requirement_ids"))
@@ -293,6 +326,7 @@ def edit_answer(rid: int, body: AnswerIn, cu: CurrentUser = Depends(require("rfp
     for k, v in body.model_dump().items():
         setattr(c, k, v)
     c.approved = False
+    c.origin_detail = {**(c.origin_detail or {}), "edited": True}  # matching again leaves it alone
     audit(db, cu.user, "rfp.answer_edited", "rfp_requirement", rid, status=body.status)
     db.commit()
     return req_out(r, c)
@@ -421,6 +455,7 @@ def revise_stage(wid: int, key: str, body: ReviseIn, cu: CurrentUser = Depends(r
     ws, s = _ws(db, wid), _stage(key)
     if key not in workflow.REVISABLE:
         raise HTTPException(400, f"{s['label']} is edited directly")
+    _need_ai(db, wid)
     instruction = body.instruction.strip()
     if len(instruction) < 3:
         raise HTTPException(400, "Say what should change")
@@ -729,6 +764,7 @@ def chat_ask(wid: int, body: ChatIn, cu: CurrentUser = Depends(require("rfp.view
     """Answer a question about this RFP, or propose changes the team can apply. A proposed change to a review step is
     prepared straight away (as a draft on that step) when the user may edit and no job is running."""
     ws = _ws(db, wid)
+    _need_ai(db, wid)
     question = body.question.strip()
     if not question:
         raise HTTPException(400, "Type a question")
@@ -762,6 +798,7 @@ def _chat_action(db: Session, wid: int, mid: int, index: int) -> tuple[RFPAgentR
 
 
 def _prepare(db: Session, ws: RFPWorkspace, cu: CurrentUser, run: RFPAgentRun, index: int) -> None:
+    _need_ai(db, ws.id)
     a = run.output["actions"][index]
     job = _enqueue_rfp(db, "rfp.revise", ws, cu, stage=a["stage"], instruction=a["instruction"],
                        requirement_ids=a.get("requirement_ids") or [], by=_who(cu))
@@ -877,6 +914,7 @@ def update_template(tid: int, body: dict, cu: CurrentUser = Depends(require("rfp
 @router.post("/workspaces/{wid}/proposal")
 def generate_proposal(wid: int, body: dict, cu: CurrentUser = Depends(require("rfp.edit")), db: Session = Depends(get_db)):
     ws = _ws(db, wid)
+    _need_ai(db, wid)
     tid = body.get("template_id") or ws.template_id
     t = db.get(RFPTemplate, tid) if tid else None
     if not t or t.kind != "template":
@@ -906,8 +944,8 @@ def proposal_job(db: Session, job: Job, ctx: JobContext) -> dict:
             f"<compliance_answers>\n{compliance_digest(db, ws)[:200000]}\n</compliance_answers>\n</workspace_material>\n"
             f"<knowledge>\n{retrieval.format_hits(hits)}\n</knowledge>\n{sample_text}")
     ctx.progress(20, "Writing proposal content")
-    out = ai.call(db, "proposal_generation", system=playbook.with_playbook(db, A.PROPOSAL_SYSTEM), user=user, schema=A.PROPOSAL_SCHEMA,
-                  user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
+    out = aimode.call(db, "proposal_generation", system=playbook.with_playbook(db, A.PROPOSAL_SYSTEM), user=user, schema=A.PROPOSAL_SCHEMA,
+                  user_id=job.created_by, ref_id=ws.id, job_id=job.id)
     content = {s["placeholder"]: s["content"] for s in out["sections"]}
     n = (db.scalar(select(func.max(RFPProposal.version)).where(RFPProposal.workspace_id == ws.id)) or 0) + 1
     db.add(RFPProposal(workspace_id=ws.id, template_id=t.id, version=n, content=content, created_by=job.created_by))

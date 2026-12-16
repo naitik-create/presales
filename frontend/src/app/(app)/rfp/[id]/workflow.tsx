@@ -34,8 +34,8 @@ const HINTS: Record<string, string> = {
   compliance: "e.g. make these Partially Compliant: custom integration needed through REST API",
 };
 
-export function BidWorkflow({ wid, step, setStep, busy, onJob, renderCompliance, renderBoq }: {
-  wid: string; step: string | null; setStep: (k: string) => void; busy: boolean; onJob: () => void;
+export function BidWorkflow({ wid, step, setStep, busy, noAi, onJob, renderCompliance, renderBoq }: {
+  wid: string; step: string | null; setStep: (k: string) => void; busy: boolean; noAi: boolean; onJob: () => void;
   renderCompliance: (onRevise: (ids: number[]) => void, reloadWorkflow: () => void) => ReactNode;
   renderBoq: (reloadWorkflow: () => void) => ReactNode;
 }) {
@@ -71,7 +71,7 @@ export function BidWorkflow({ wid, step, setStep, busy, onJob, renderCompliance,
       </div>
       <div className="flex min-w-0 flex-col gap-4">
         {msg && <Alert tone={msg.tone}>{msg.text}</Alert>}
-        <StepPanel key={`${active.key}-${active.run_id}-${active.status}`} wid={wid} s={active} n={idx + 1} busy={busy}
+        <StepPanel key={`${active.key}-${active.run_id}-${active.status}`} wid={wid} s={active} n={idx + 1} busy={busy} noAi={noAi}
           out={AGENT_OF[active.key] ? agents.data[AGENT_OF[active.key]]?.output : null} compliance={wf.data.compliance}
           setMsg={setMsg} onChanged={(d?: any) => { if (d?.stages) wf.setData(d); reload(); }} onJob={onJob}
           next={stages[idx + 1]} goNext={() => stages[idx + 1] && setStep(stages[idx + 1].key)}
@@ -100,7 +100,7 @@ function AllApproved({ wid, count, total }: { wid: string; count: number; total:
   );
 }
 
-function StepPanel({ wid, s, n, busy, out, compliance, setMsg, onChanged, onJob, next, goNext, renderCompliance, renderBoq, reload }: any) {
+function StepPanel({ wid, s, n, busy, noAi, out, compliance, setMsg, onChanged, onJob, next, goNext, renderCompliance, renderBoq, reload }: any) {
   const { can } = useSession();
   const docStage = s.key in AGENT_OF;
   const [editing, setEditing] = useState(false);
@@ -121,7 +121,7 @@ function StepPanel({ wid, s, n, busy, out, compliance, setMsg, onChanged, onJob,
   const approve = (yes: boolean) => act(() => api.post(`/rfp/workspaces/${wid}/stages/${s.key}/approve`, { approved: yes }),
     yes ? `${s.label} approved. Its downloads are open.` : `${s.label} reopened.`);
   const regenerate = async () => {
-    if (!window.confirm(`Generate ${s.label} again from the RFP? Your current version stays in the version history.`)) return;
+    if (!window.confirm(`Generate ${s.label} again from the RFP${noAi || s.key === "scope" ? " by rules, without AI" : ", using AI (charged)"}? Your current version stays in the version history.`)) return;
     try { await api.post(`/rfp/workspaces/${wid}/agents/${AGENT_OF[s.key]}/run`); setMsg({ tone: "info", text: `${s.label} is being generated.` }); onJob(); }
     catch (e) { setMsg({ tone: "error", text: (e as Error).message }); }
   };
@@ -144,7 +144,7 @@ function StepPanel({ wid, s, n, busy, out, compliance, setMsg, onChanged, onJob,
       <Card title={<span className="flex flex-wrap items-center gap-2">Step {n} · {s.label} <Badge tone={STATUS[s.status].tone}>{STATUS[s.status].label}</Badge></span>}
         actions={<>
           {docStage && can("rfp.edit") && !approved && !editing && out && <Button disabled={busy} onClick={() => { setDoc(structuredClone(out)); setEditing(true); }}><Pencil size={16} /> Edit</Button>}
-          {docStage && can("rfp.edit") && !approved && !editing && out && <Button disabled={busy} onClick={() => setAsking([])}><Sparkles size={16} /> Ask AI to change</Button>}
+          {docStage && can("rfp.edit") && !noAi && !approved && !editing && out && <Button disabled={busy} onClick={() => setAsking([])}><Sparkles size={16} /> Ask AI to change</Button>}
           {docStage && can("rfp.edit") && !approved && !editing && <Button variant="ghost" disabled={busy} onClick={regenerate}><RefreshCw size={16} /> {out ? "Regenerate" : "Generate"}</Button>}
           {docStage && s.versions > 1 && <Button variant="ghost" onClick={() => setShowVersions(true)}><History size={16} /> Versions ({s.versions})</Button>}
           {can("rfp.approve") && !approved && !editing && s.status !== "not_run" &&
@@ -198,7 +198,7 @@ function StepPanel({ wid, s, n, busy, out, compliance, setMsg, onChanged, onJob,
       {s.key === "considerations" && out && <ConsiderationsView d={editing ? doc : out} editing={editing} set={setDoc} />}
       {s.key === "prebid" && out && <PrebidView d={editing ? doc : out} editing={editing} set={setDoc} />}
       {s.key === "compliance" && <>
-        <ComplianceSummary c={compliance} />
+        <ComplianceSummary c={compliance} noAi={noAi} />
         {renderCompliance((ids: number[]) => { if (!approved) setAsking(ids); }, reload)}
       </>}
       {s.key === "boq" && renderBoq(reload)}
@@ -256,7 +256,7 @@ function Versions({ wid, s, onClose, act }: any) {
   );
 }
 
-function ComplianceSummary({ c }: { c: any }) {
+function ComplianceSummary({ c, noAi }: { c: any; noAi: boolean }) {
   return (
     <Card title="Compliance position">
       <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -264,7 +264,7 @@ function ComplianceSummary({ c }: { c: any }) {
         {Object.entries(c.by_status || {}).map(([k, v]) => <Badge key={k} tone={k === "Compliant" ? "success" : k === "Non-Compliant" ? "error" : k === "Not Applicable" ? "neutral" : "warning"}>{k}: {String(v)}</Badge>)}
       </div>
       <p className="mt-2 text-sm text-muted">{c.from_past_rfps} answer(s) use a past submitted RFP ({c.only_past_rfps} from past RFPs alone; the rest also cite current docs).
-        Open an answer to see which past bid it came from. Select answers and use “Ask AI to change selected” to revise them, or edit one directly.
+        Open an answer to see which past bid it came from. {noAi ? "Open an answer to edit it." : "Select answers and use “Ask AI to change selected” to revise them, or edit one directly."}
         Approving the step approves every answer.</p>
     </Card>
   );

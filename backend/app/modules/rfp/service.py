@@ -5,7 +5,6 @@ from difflib import SequenceMatcher
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.ai import client as ai
 from app.ai import embeddings, retrieval
 from app.core.jobs import ON_END, JobContext, handler
 from app.core.notify import notify
@@ -16,7 +15,7 @@ from app.models.knowledge import KnowledgeSection, SizingRule
 from app.models.rfp import RFPAgentRun, RFPComplianceResponse, RFPDocument, RFPRequirement, RFPWorkspace
 from app.modules.ask.sizing import apply_rules, required_inputs
 from app.modules.rfp import agents as A
-from app.modules.rfp import bidpack, hwsizing, smartscan
+from app.modules.rfp import aimode, bidpack, bidrules, factrules, hwsizing, quantities, smartscan
 from app.modules.rfp import playbook
 from app.modules.rfp.playbook import with_playbook
 from app.common.text import normalise
@@ -73,9 +72,9 @@ def extract_requirements(db: Session, ws: RFPWorkspace, docs: list[RFPDocument],
     reqs: list[dict] = []
     wins = windows(docs)
     for i, (fname, text) in enumerate(wins):
-        out = ai.call(db, "requirement_extraction", system=A.EXTRACT_SYSTEM,
+        out = aimode.call(db, "requirement_extraction", system=A.EXTRACT_SYSTEM,
                       user=f'<document name="{fname}">\n{text}\n</document>', schema=A.EXTRACT_SCHEMA,
-                      user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
+                      user_id=job.created_by, ref_id=ws.id, job_id=job.id)
         for r in out["requirements"]:
             if r["text"].strip():
                 reqs.append({**r, "file": fname})
@@ -96,7 +95,7 @@ def rule_requirements(docs: list[RFPDocument], rows: bool = False) -> list[dict]
 
 def find_requirements(db: Session, ws: RFPWorkspace, docs: list[RFPDocument], ctx: JobContext, job: Job) -> tuple[list[dict], str]:
     found = rule_requirements(docs, rows=playbook.flag(playbook.load_playbook(db), "requirement_rows"))
-    if len(found) >= MIN_RULE_REQUIREMENTS:
+    if len(found) >= MIN_RULE_REQUIREMENTS or aimode.no_ai(db, ws.id):
         return found, "rules"
     return extract_requirements(db, ws, docs, ctx, job), "ai"
 
@@ -184,8 +183,8 @@ def run_compliance(db: Session, ws: RFPWorkspace, reqs: list[RFPRequirement], ct
                           f"Requirement: {x.requirement}\nStatus: {x.status}\nResponse: {x.response}</source>" for x in past)
             parts.append(f'<requirement id="{r.id}" ref="{r.source_file} {r.source_ref}">{r.text}</requirement>\n'
                          f"<sources>\n{retrieval.format_hits(hits)}\n{p}\n</sources>")
-        out = ai.call(db, "technical_compliance", system=with_playbook(db, A.COMPLIANCE_SYSTEM), user="\n\n".join(parts),
-                      schema=A.COMPLIANCE_SCHEMA, user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
+        out = aimode.call(db, "technical_compliance", system=with_playbook(db, A.COMPLIANCE_SYSTEM), user="\n\n".join(parts),
+                      schema=A.COMPLIANCE_SCHEMA, user_id=job.created_by, ref_id=ws.id, job_id=job.id)
         by_id = {str(r.id): r for r in batch}
         for a in out["answers"]:
             r = by_id.get(a["requirement_id"])
@@ -275,8 +274,8 @@ def run_scope(db: Session, ws: RFPWorkspace, job: Job) -> dict:
     for i in range(0, len(rows), SCOPE_BATCH):
         listing = "\n".join(f"{r.number} | {r.category} | {r.source_file} {r.source_ref} | {' '.join(r.text.split())[:500]}"
                             f" | {c.status if c else 'pending'}" for r, c in rows[i:i + SCOPE_BATCH])
-        out = ai.call(db, agent_key, system=with_playbook(db, system), user=f'<document name="requirements">\n{listing}\n</document>\n{knowledge}',
-                      schema=schema, user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
+        out = aimode.call(db, agent_key, system=with_playbook(db, system), user=f'<document name="requirements">\n{listing}\n</document>\n{knowledge}',
+                      schema=schema, user_id=job.created_by, ref_id=ws.id, job_id=job.id)
         bidpack.merge_outputs(merged, out)
     bidpack.finalise_scope(merged, [r.number for r, _ in rows])
     merged["citations"] = [h.citation() for h in hits]
@@ -324,10 +323,10 @@ def run_considerations(db: Session, ws: RFPWorkspace, job: Job) -> dict:
     allowed = set(db.scalars(select(KnowledgeSection.key)))
     hits = retrieval.search(db, "Motadata standard deviations exclusions commercial terms partner responsibilities "
                                 "OEM eligibility MAF", allowed, sections=SCOPE_SECTIONS, top_k=6)
-    out = ai.call(db, agent_key, system=with_playbook(db, system),
+    out = aimode.call(db, agent_key, system=with_playbook(db, system),
                   user=f"<bid_material>\n{considerations_material(db, ws)}\n</bid_material>\n"
                        f"<knowledge>\n{retrieval.format_hits(hits)}\n</knowledge>",
-                  schema=schema, user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
+                  schema=schema, user_id=job.created_by, ref_id=ws.id, job_id=job.id)
     order = {"High": 0, "Medium": 1, "Low": 2}
     out["items"] = sorted(out.get("items") or [], key=lambda x: order.get(x.get("impact"), 3))
     out["citations"] = [h.citation() for h in hits]
@@ -358,7 +357,65 @@ def past_prebid_material(db: Session) -> str:
             f"authority's reply where known\">\n{retrieval.format_hits(hits[:16])}\n</past_prebid_queries>")
 
 
+def rfp_segments(db: Session, ws: RFPWorkspace) -> tuple[list[dict], str]:
+    """The text of the RFP and its corrigenda, and the name of the first document."""
+    docs = db.scalars(select(RFPDocument).where(RFPDocument.workspace_id == ws.id, RFPDocument.role.in_(["rfp", "corrigendum"]))
+                      .order_by(RFPDocument.id)).all()
+    return [s for d in docs for s in d.extracted or []], docs[0].name if docs else ""
+
+
+def weak_requirements(db: Session, ws: RFPWorkspace) -> tuple[dict, list[str]]:
+    """(answers per status, the requirements in our scope that are not met)."""
+    rows = db.execute(select(RFPRequirement, RFPComplianceResponse)
+                      .join(RFPComplianceResponse, RFPComplianceResponse.requirement_id == RFPRequirement.id)
+                      .where(RFPRequirement.workspace_id == ws.id, RFPRequirement.active.is_(True))
+                      .order_by(RFPRequirement.id)).all()
+    counts: dict[str, int] = {}
+    for _r, c in rows:
+        counts[c.status] = counts.get(c.status, 0) + 1
+    return counts, [f"{r.number} [{r.source_ref}] {' '.join(r.text.split())}" for r, c in rows
+                    if c.status in ("Non-Compliant", "Partially Compliant")]
+
+
+def run_by_rules(db: Session, ws: RFPWorkspace, key: str) -> dict:
+    """A review step made without AI (No AI mode)."""
+    if key == "analysis":
+        return factrules.read_synopsis(rfp_segments(db, ws)[0])
+    if key == "considerations":
+        return bidrules.considerations(_latest(db, ws.id, "analysis"), _latest(db, ws.id, "scope"), *weak_requirements(db, ws))
+    if key == "prebid":
+        segs, name = rfp_segments(db, ws)
+        limit = min(A.PREBID_MAX, playbook.load_playbook(db).output_rules.prebid_max)
+        return bidpack.finalise_prebid(bidrules.prebid(segs, document=name, limit=limit, quantities=quantities.read_quantities(segs)))
+    raise aimode.Blocked()
+
+
+def match_again(db: Session, ws: RFPWorkspace, ctx: JobContext | None = None, ids: list[int] | None = None) -> dict:
+    """Look again in the past answers for requirements that have no confirmed answer yet. No AI. Answers that are
+    approved, matched, edited by the team or written by the AI are left alone, and so is the scope."""
+    q = (select(RFPRequirement, RFPComplianceResponse)
+         .outerjoin(RFPComplianceResponse, RFPComplianceResponse.requirement_id == RFPRequirement.id)
+         .where(RFPRequirement.workspace_id == ws.id, RFPRequirement.active.is_(True)).order_by(RFPRequirement.id))
+    if ids:
+        q = q.where(RFPRequirement.id.in_(ids))
+    reqs, scopes = [], {}
+    for r, c in db.execute(q).all():
+        if c is not None:
+            d = c.origin_detail or {}
+            open_answer = c.status == "Needs Product Validation" and (d.get("match") == "probable" or not (c.response or "").strip())
+            if c.approved or d.get("edited") or c.origin not in ("rule", "submitted_rfp") or d.get("match") == "match" or not open_answer:
+                continue
+            if d.get("scope"):
+                scopes[r.id] = {"scope": d["scope"], "reason": d.get("scope_reason", ""), "module": d.get("module", ""),
+                                "product": d.get("product", "")}
+        reqs.append(r)
+    counts = smart_compliance(db, ws, reqs, ctx, 5, 95, scopes=scopes)
+    return {"checked": len(reqs), "match": counts["match"], "probable": counts["probable"], "none": counts["none"]}
+
+
 def run_doc_agent(db: Session, ws: RFPWorkspace, key: str, job: Job) -> dict:
+    if key != "scope" and aimode.no_ai(db, ws.id):
+        return run_by_rules(db, ws, key)
     if key == "scope":  # built from the keyword scope of each requirement, no AI (run_scope is the AI version)
         return smartscan.scope_matrix(scope_rows(db, ws.id))
     if key == "considerations":
@@ -389,8 +446,8 @@ def run_doc_agent(db: Session, ws: RFPWorkspace, key: str, job: Job) -> dict:
             sys += f"\nReturn at most {limit} queries."
     merged: dict = {}
     for part in parts:
-        out = ai.call(db, agent_key, system=sys, user=part + extra, schema=schema, user_id=job.created_by,
-                      ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
+        out = aimode.call(db, agent_key, system=sys, user=part + extra, schema=schema, user_id=job.created_by,
+                      ref_id=ws.id, job_id=job.id)
         bidpack.merge_outputs(merged, out)
     if key == "analysis":
         bidpack.finalise_analysis(merged)
@@ -448,6 +505,8 @@ def process(db: Session, job: Job, ctx: JobContext) -> dict:
     db.flush()
     embed_requirements(db, new)
     db.commit()
+    if not new and aimode.no_ai(db, ws.id):
+        raise ValueError("The rules found no requirements in this RFP. It may be a poor scan. Switch it to AI mode and analyse it again.")
     ctx.progress(42, f"{len(new)} requirements identified ({'by rules' if method == 'rules' else 'by AI'})")
     counts = smart_compliance(db, ws, new, ctx)  # scope and past answers: no AI
     store_scope(db, ws, job.id)
@@ -477,6 +536,12 @@ def process(db: Session, job: Job, ctx: JobContext) -> dict:
 def rerun_agent(db: Session, job: Job, ctx: JobContext) -> dict:
     ws = db.get(RFPWorkspace, job.payload["workspace_id"])
     key = job.payload["agent"]
+    if key == "match" or (key == "compliance" and aimode.no_ai(db, ws.id)):
+        out = match_again(db, ws, ctx, job.payload.get("requirement_ids"))
+        store_scope(db, ws, job.id)  # a past answer can settle an unsure scope
+        db.commit()
+        ctx.progress(100, f"{out['checked']} open requirement(s) checked: {out['match']} matched, {out['probable']} probable, {out['none']} not found")
+        return {"agent": "match", **out}
     if key == "compliance":
         ids = job.payload.get("requirement_ids")
         q = select(RFPRequirement).where(RFPRequirement.workspace_id == ws.id, RFPRequirement.active.is_(True))
@@ -507,7 +572,8 @@ def corrigendum(db: Session, job: Job, ctx: JobContext) -> dict:
     next_no = (db.scalar(select(func.count()).select_from(RFPRequirement).where(RFPRequirement.workspace_id == ws.id)) or 0) + 1
     for r in existing:
         r.change = ""
-    if mode == "revised":
+    by_rules = mode != "revised" and aimode.no_ai(db, ws.id)  # cannot tell which requirements a corrigendum removes
+    if mode == "revised" or by_rules:
         found, _method = find_requirements(db, ws, docs, ctx, job)
         unmatched = {r.id: r for r in existing}
         for f in found:
@@ -530,15 +596,15 @@ def corrigendum(db: Session, job: Job, ctx: JobContext) -> dict:
                 next_no += 1
                 db.add(nr)
                 changed_reqs.append(nr)
-        for r in unmatched.values():
+        for r in ([] if by_rules else unmatched.values()):
             r.change, r.active = "removed", False
     else:
         listing = "\n".join(f"{r.number}: {r.text[:400]}" for r in existing)
         by_no = {r.number: r for r in existing}
         for fname, text in windows(docs):
-            out = ai.call(db, "requirement_extraction", system=A.CORRIGENDUM_SYSTEM,
+            out = aimode.call(db, "requirement_extraction", system=A.CORRIGENDUM_SYSTEM,
                           user=f"<requirements>\n{listing}\n</requirements>\n<document name=\"{fname}\">\n{text}\n</document>",
-                          schema=A.CORRIGENDUM_SCHEMA, user_id=job.created_by, ref_type="rfp_workspace", ref_id=ws.id, job_id=job.id)
+                          schema=A.CORRIGENDUM_SCHEMA, user_id=job.created_by, ref_id=ws.id, job_id=job.id)
             for ch in out["changes"]:
                 target = by_no.get(ch["original_number"])
                 if ch["action"] == "added":

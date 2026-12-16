@@ -33,8 +33,10 @@ function Workspaces() {
   const router = useRouter();
   const { data, loading } = useApi<any[]>("/rfp/workspaces");
   const customers = useApi<any[]>("/customers");
+  const playbook = useApi<any>("/rfp/playbook");
+  const modeChoice = !!playbook.data?.playbook?.feature_flags?.no_ai_mode;
   const [open, setOpen] = useState(false);
-  const [f, setF] = useState<any>({ name: "", customer_id: "", product_version: "", due_date: "", products: ["ObserveOps", "ServiceOps"] });
+  const [f, setF] = useState<any>({ name: "", customer_id: "", product_version: "", due_date: "", products: ["ObserveOps", "ServiceOps"], mode: "ai" });
   async function create() {
     const r = await api.post("/rfp/workspaces", { ...f, customer_id: f.customer_id ? Number(f.customer_id) : null, due_date: f.due_date || null });
     router.push(`/rfp/${r.id}`);
@@ -68,6 +70,8 @@ function Workspaces() {
                 onChange={(e) => setF({ ...f, products: e.target.checked ? [...f.products, p] : f.products.filter((x: string) => x !== p) })} />{p}</label>))}
             </div>
           </Field>
+          {modeChoice && <Field label="Mode" hint={f.mode === "no_ai" ? "Every step is made by rules and your past answers. Nothing is charged. You can change this later." : "Claude writes the synopsis, considerations and pre-bid queries. Each run is charged."}>
+            <Select value={f.mode} onChange={(e) => setF({ ...f, mode: e.target.value })} options={[{ value: "ai", label: "AI mode" }, { value: "no_ai", label: "No AI mode (free)" }]} /></Field>}
           <div><Button variant="primary" disabled={!f.name} onClick={create}>Create</Button></div>
         </div>
       </Modal>

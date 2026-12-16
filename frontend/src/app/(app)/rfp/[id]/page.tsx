@@ -27,6 +27,7 @@ export default function WorkspacePage({ params }: { params: Promise<{ id: string
   const job = useJobPoll(running, () => ws.reload());
   if (!ws.data) return <Spinner />;
   const w = ws.data;
+  const noAi = w.mode === "no_ai";
   const current = tab || (w.status !== "Uploaded" ? "workflow" : "documents");
   const run = async (fn: () => Promise<any>, ok: string) => {
     try { await fn(); setMsg({ tone: "success", text: ok }); ws.reload(); } catch (e) { setMsg({ tone: "error", text: (e as Error).message }); }
@@ -36,8 +37,9 @@ export default function WorkspacePage({ params }: { params: Promise<{ id: string
       <PageHeader title={w.name} subtitle={<span className="flex flex-wrap items-center gap-2"><StatusBadge status={w.status} />
         {w.customer && <span>{w.customer}</span>}<span>Revision {w.revision}</span>{w.due_date && <span>Due {fmtDate(w.due_date)}</span>}
         <span>Estimated AI cost {money(w.estimated_cost)}</span></span>}
-        actions={w.status !== "Uploaded" && <Button variant={chatOpen ? "secondary" : "primary"} onClick={() => setChatOpen(!chatOpen)}><MessageSquare size={16} /> Ask this RFP</Button>} />
-      <RfpChat wid={id} open={chatOpen} onClose={() => setChatOpen(false)} onChanged={() => { setVersion((v) => v + 1); ws.reload(); }} />
+        actions={w.status !== "Uploaded" && !noAi && <Button variant={chatOpen ? "secondary" : "primary"} onClick={() => setChatOpen(!chatOpen)}><MessageSquare size={16} /> Ask this RFP</Button>} />
+      {w.mode_choice && <ModeSwitch w={w} busy={!!running} run={run} />}
+      <RfpChat wid={id} open={chatOpen && !noAi} onClose={() => setChatOpen(false)} onChanged={() => { setVersion((v) => v + 1); ws.reload(); }} />
       {msg && <div className="mb-4"><Alert tone={msg.tone}>{msg.text}</Alert></div>}
       {running && job && (
         <div className="mb-4"><Card title={`Job #${job.id} · ${job.status}`} actions={<Button onClick={() => run(() => api.post(`/admin/jobs/${job.id}/cancel`), "Cancel requested")}>Cancel</Button>}>
@@ -50,13 +52,31 @@ export default function WorkspacePage({ params }: { params: Promise<{ id: string
         { key: "export", label: "Export and submit" }]} />
       {current === "documents" && <Documents w={w} reload={ws.reload} run={run} busy={!!running} />}
       {current === "workflow" && <BidWorkflow key={`${w.job?.id}-${w.job?.status}-${version}`} wid={id} step={step} setStep={setStep}
-        busy={!!running} onJob={ws.reload}
-        renderCompliance={(onRevise, reloadWf) => <Requirements wid={id} busy={!!running} run={run} onRevise={onRevise} onChanged={reloadWf} />}
+        busy={!!running} noAi={noAi} onJob={ws.reload}
+        renderCompliance={(onRevise, reloadWf) => <Requirements wid={id} busy={!!running} noAi={noAi} run={run} onRevise={onRevise} onChanged={reloadWf} />}
         renderBoq={(reloadWf) => <BidParameters wid={id} onSaved={reloadWf} />} />}
-      {current === "analysis" && <Analysis key={version} wid={id} busy={!!running} run={run} />}
-      {current === "proposal" && <Proposal w={w} run={run} busy={!!running} />}
+      {current === "analysis" && <Analysis key={version} wid={id} noAi={noAi} busy={!!running} run={run} />}
+      {current === "proposal" && <Proposal w={w} run={run} busy={!!running} noAi={noAi} />}
       {current === "export" && <ExportTab w={w} run={run} />}
     </>
+  );
+}
+
+/** AI mode or No AI mode for this RFP. What was made before stays; the server blocks paid AI in No AI mode. */
+function ModeSwitch({ w, busy, run }: any) {
+  const { can } = useSession();
+  const noAi = w.mode === "no_ai";
+  const set = (mode: string) => run(() => api.put(`/rfp/workspaces/${w.id}/mode`, { mode }), mode === "no_ai" ? "No AI mode is on. Nothing on this RFP will be charged." : "AI mode is on. AI steps are charged when you run them.");
+  return (
+    <div className="mb-4 flex flex-wrap items-center gap-3 rounded border border-border p-3">
+      <div role="group" aria-label="Mode" className="flex flex-wrap gap-2">
+        <Button variant={noAi ? "secondary" : "primary"} aria-pressed={!noAi} disabled={busy || !can("rfp.edit")} onClick={() => noAi && set("ai")}><Sparkles size={16} /> AI mode</Button>
+        <Button variant={noAi ? "primary" : "secondary"} aria-pressed={noAi} disabled={busy || !can("rfp.edit")} onClick={() => !noAi && set("no_ai")}>No AI mode</Button>
+      </div>
+      <span className="text-sm text-muted">{noAi
+        ? "Every step is made by rules and your past answers. Paid AI is blocked. Check each value against the page given."
+        : "Claude writes the synopsis, key considerations and pre-bid queries. Each run is charged."}</span>
+    </div>
   );
 }
 
@@ -126,7 +146,7 @@ function Documents({ w, reload, run, busy }: any) {
   );
 }
 
-function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
+function Requirements({ wid, busy, noAi, run, onRevise, onChanged }: any) {
   const { can } = useSession();
   const [filter, setFilter] = useState({ scope: "mine", match: "", status: "", change: "", approved: "", q: "" });
   const summary = useApi<any>(`/rfp/workspaces/${wid}/scope-summary`);
@@ -150,7 +170,7 @@ function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
           <Badge tone="success">Matched past answer: {sm.match}</Badge><Badge tone="warning">Probable, check: {sm.probable}</Badge>
           <Badge tone="neutral">Not found: {sm.none}</Badge>
           {sm.unsure > 0 && <button className="underline" onClick={() => setFilter({ ...filter, scope: "unsure", match: "" })}>{sm.unsure} unsure, confirm them</button>}
-          <span className="text-muted">No AI was used for these. Select the “Not found” ones and use “Ask AI for selected” only if you want a draft.</span>
+          <span className="text-muted">No AI was used for these. {noAi ? "Open the “Not found” ones to answer them." : "Select the “Not found” ones and use “Ask AI for selected” only if you want a draft."}</span>
         </div>)}
       <div className="flex flex-wrap items-end gap-3">
         <Field label="Scope"><Select value={filter.scope} onChange={(e) => setFilter({ ...filter, scope: e.target.value })}
@@ -163,8 +183,9 @@ function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
           options={[{ value: "", label: "All" }, { value: "false", label: "Not approved" }, { value: "true", label: "Approved" }]} /></Field>
         <Field label="Search"><Input value={filter.q} onChange={(e) => setFilter({ ...filter, q: e.target.value })} /></Field>
         {can("rfp.approve") && <Button disabled={!sel.length} onClick={() => approve(sel).then(() => setSel([]))}><CheckCheck size={16} /> Approve selected ({sel.length})</Button>}
-        {can("rfp.edit") && onRevise && <Button disabled={busy || !sel.length || sel.length > 30} onClick={() => onRevise(sel)}><Sparkles size={16} /> Ask AI to change selected</Button>}
-        {can("rfp.edit") && <Button disabled={busy || !sel.length} onClick={() => confirm(`Ask AI to draft answers for ${sel.length} requirement(s)? This uses AI tokens.`) && run(() => api.post(`/rfp/workspaces/${wid}/agents/compliance/run`, { requirement_ids: sel }), "AI is drafting answers for the selected requirements")}><RefreshCw size={16} /> Ask AI for selected ({sel.length})</Button>}
+        {can("rfp.edit") && <Button disabled={busy} onClick={() => run(() => api.post(`/rfp/workspaces/${wid}/agents/match/run`), "Checking the open requirements against your past answers. No AI is used.")}><RefreshCw size={16} /> Match again from past RFPs</Button>}
+        {can("rfp.edit") && !noAi && onRevise && <Button disabled={busy || !sel.length || sel.length > 30} onClick={() => onRevise(sel)}><Sparkles size={16} /> Ask AI to change selected</Button>}
+        {can("rfp.edit") && !noAi && <Button disabled={busy || !sel.length} onClick={() => confirm(`Ask AI to draft answers for ${sel.length} requirement(s)? This uses AI tokens.`) && run(() => api.post(`/rfp/workspaces/${wid}/agents/compliance/run`, { requirement_ids: sel }), "AI is drafting answers for the selected requirements")}><RefreshCw size={16} /> Ask AI for selected ({sel.length})</Button>}
         {can("rfp.edit") && filter.scope !== "mine" && <Button disabled={busy || !sel.length} onClick={() => move(sel, "mine")}>Move to my scope</Button>}
         {can("rfp.edit") && filter.scope !== "not_mine" && <Button disabled={busy || !sel.length} onClick={() => move(sel, "not_mine")}>Not mine</Button>}
       </div>
@@ -186,7 +207,8 @@ function Requirements({ wid, busy, run, onRevise, onChanged }: any) {
                 {r.answer.origin_detail.match === "probable" && <div className="text-sm">Probable {r.answer.origin_detail.similarity}%</div>}</>
                 : scopeBy[r.number] && <><Badge tone={OWNER_TONE[scopeBy[r.number].owner] || "neutral"}>{scopeBy[r.number].owner}</Badge>
                 <div className="text-sm text-muted">{scopeBy[r.number].module}</div></>}</td>
-              <td className="max-w-prose">{r.answer?.response}</td>
+              <td className="max-w-prose">{r.answer?.response || (r.answer?.origin === "rule" && r.answer.validation_remarks?.includes("Closest past") &&
+                <span className="text-sm text-muted">Closest past{r.answer.validation_remarks.split("Closest past")[1]}</span>)}</td>
               <td>{r.answer?.origin}{r.answer?.origin_detail?.reused_from?.map((x: any, i: number) => <div key={i} className="text-sm text-muted">{x.customer} {x.date} v{x.product_version}</div>)}</td>
               <td><Button variant="ghost" onClick={() => setOpen(r)}>Open</Button></td>
             </tr>
@@ -240,7 +262,7 @@ function AnswerModal({ r, onClose, onSaved, approve }: any) {
   );
 }
 
-function Analysis({ wid, busy, run }: any) {
+function Analysis({ wid, busy, noAi, run }: any) {
   const { can } = useSession();
   const { data, reload } = useApi<any>(`/rfp/workspaces/${wid}/agents`);
   const [edit, setEdit] = useState<any | null>(null);
@@ -249,12 +271,13 @@ function Analysis({ wid, busy, run }: any) {
   return (
     <div className="flex flex-col gap-4">
       <Alert tone="info">Supporting analysis. Synopsis, scope matrix, key considerations, pre-bid queries, compliance and BOQ are reviewed and approved on the Bid workflow tab.</Alert>
+      {noAi && <Alert tone="info">These extra analyses need AI. Switch this RFP to AI mode to run them.</Alert>}
       {Object.keys(AGENT_LABELS).map((k) => {
         const r = data[k];
         return (
           <Card key={k} title={<span>{AGENT_LABELS[k]} {r?.approved && <Badge tone="success">Approved</Badge>} {r?.edited && <Badge tone="info">Edited</Badge>}</span>}
             actions={<>
-              {can("rfp.edit") && <Button disabled={busy} onClick={() => run(() => api.post(`/rfp/workspaces/${wid}/agents/${k}/run`), `${AGENT_LABELS[k]} queued`)}><Sparkles size={16} /> Run</Button>}
+              {can("rfp.edit") && !noAi && <Button disabled={busy} onClick={() => run(() => api.post(`/rfp/workspaces/${wid}/agents/${k}/run`), `${AGENT_LABELS[k]} queued`)}><Sparkles size={16} /> Run</Button>}
               {r && can("rfp.edit") && <Button onClick={() => { setEdit(r); setText(JSON.stringify(r.output, null, 2)); }}>Edit</Button>}
               {r && !r.approved && can("rfp.approve") && <Button onClick={() => api.post(`/rfp/agent-runs/${r.id}/approve`).then(reload)}>Approve</Button>}
             </>}>
@@ -458,7 +481,7 @@ function Output({ value }: { value: any }) {
   );
 }
 
-function Proposal({ w, run, busy }: any) {
+function Proposal({ w, run, busy, noAi }: any) {
   const { can } = useSession();
   const templates = useApi<any[]>("/rfp/templates?module=rfp");
   const proposals = useApi<any[]>(`/rfp/workspaces/${w.id}/proposals`);
@@ -471,8 +494,9 @@ function Proposal({ w, run, busy }: any) {
       <Card title="Generate technical proposal">
         <div className="flex flex-wrap items-end gap-4">
           <Field label="Template"><Select value={tid} onChange={(e) => setTid(e.target.value)} options={[{ value: "", label: "Select" }, ...tpls.map((t) => ({ value: t.id, label: `${t.name} v${t.version}` }))]} /></Field>
-          {can("rfp.edit") && <Button variant="primary" disabled={!tid || busy} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/proposal`, { template_id: Number(tid) }), "Proposal generation queued")}><Sparkles size={16} /> Generate</Button>}
+          {can("rfp.edit") && <Button variant="primary" disabled={!tid || busy || noAi} onClick={() => run(() => api.post(`/rfp/workspaces/${w.id}/proposal`, { template_id: Number(tid) }), "Proposal generation queued")}><Sparkles size={16} /> Generate</Button>}
         </div>
+        {noAi && <p className="mt-2 text-sm text-muted">Writing the proposal needs AI. Switch this RFP to AI mode to generate it.</p>}
         {!tpls.length && <p className="mt-2 text-sm text-muted">Upload a template with placeholders under RFP Intelligence &gt; Templates and samples.</p>}
       </Card>
       {latest && (

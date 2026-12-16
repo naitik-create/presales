@@ -227,3 +227,74 @@ def test_bid_parameters_from_the_rfp_text(admin, db):
     db.commit()
     out = admin.get(path).json()
     assert (out["params"]["technicians"], out["params"]["assets"], out["sources"]["assets"]) == (60, 3500, "RFP p.1")
+
+
+def test_no_ai_mode(admin, db, monkeypatch):
+    """Every step of an RFP runs without AI, and nothing in the RFP module can reach the AI client."""
+    from app.ai import client as ai, embeddings
+    from app.core.jobs import HANDLERS, JobContext
+    from app.models.core import Job
+    from app.models.rfp import RFPComplianceResponse, RFPDocument, RFPWorkspace
+    from app.modules.rfp import aimode, playbook, service
+
+    monkeypatch.setattr(embeddings, "active_config", lambda db: None)
+    monkeypatch.setattr(ai, "call", lambda *a, **k: pytest.fail("AI was called"))
+    monkeypatch.setattr(JobContext, "progress", lambda *a, **k: None)
+    new = {"name": "Test bid", "products": ["ServiceOps"], "mode": "no_ai"}
+    assert admin.post("/api/rfp/workspaces", headers=HEADERS, json={**new, "mode": "x"}).status_code == 400
+    wid = admin.post("/api/rfp/workspaces", headers=HEADERS, json=new).json()["id"]
+    path = f"/api/rfp/workspaces/{wid}"
+    out = admin.get(path).json()
+    assert (out["mode"], out["mode_choice"]) == ("ai", False)  # flag off: as before
+    assert admin.put(f"{path}/mode", headers=HEADERS, json={"mode": "no_ai"}).status_code == 400
+    playbook.save_playbook(db, {"feature_flags": {"no_ai_mode": True}})
+    db.commit()
+    assert admin.get(path).json()["mode"] == "no_ai"
+
+    admin.post(f"{path}/documents", headers=HEADERS, data={"role": "rfp"}, files={"files": ("rfp.txt", b"RFP for ITSM")})
+    doc = db.query(RFPDocument).filter_by(workspace_id=wid).one()
+    segs = [{"ref": "p.1", "section": "", "cells": [], "text": "The implementation shall be done by OEM. The contract period is for a period of 5 years."}]
+    segs += [{"ref": f"p.{i}", "section": "", "cells": [], "text": f"The system shall support incident ticket workflow number {w} for the service desk."}
+             for i, w in enumerate(("one", "two"), start=2)]
+    monkeypatch.setattr(service, "extract_documents", lambda db, ws, ctx, role="rfp": [doc])
+    doc.extracted = segs
+    db.commit()
+
+    def run(kind, **payload):
+        job = Job(kind=kind, queue="rfp", payload={"workspace_id": wid, **payload}, created_by=None, status="Completed",
+                  ref_type="rfp_workspace", ref_id=wid)
+        db.add(job)
+        db.commit()
+        return HANDLERS[kind](db, job, JobContext(job.id))
+
+    r = run("rfp.process")
+    assert r["requirements"] >= 2 and r["synopsis_error"] == ""  # fewer than the AI fallback needs, and still no AI
+    for agent in ("considerations", "prebid", "scope", "compliance", "match"):
+        run("rfp.agent", agent=agent)
+    runs = admin.get(f"{path}/agents").json()
+    assert {k: runs[k]["output"]["method"] for k in ("analysis", "considerations", "prebid")} == dict.fromkeys(("analysis", "considerations", "prebid"), "rules")
+    assert [s["how"] for s in admin.get(f"{path}/workflow").json()["stages"] if s["key"] == "synopsis"] == ["Made by rules, no AI"]
+
+    for url, body in ((f"{path}/agents/risk/run", {}), (f"{path}/chat", {"question": "What is the EMD?"}),
+                      (f"{path}/stages/synopsis/revise", {"instruction": "Make it shorter"}), (f"{path}/proposal", {})):
+        r = admin.post(url, headers=HEADERS, json=body)
+        assert r.status_code == 400 and "No AI mode" in r.text, url
+    with pytest.raises(ai.AIDisabled):
+        aimode.call(db, "rfp_analysis", ref_id=wid, system="s", user="u")
+
+    # matching again leaves answers the team wrote alone
+    reqs = admin.get(f"{path}/requirements").json()
+    admin.put(f"/api/rfp/requirements/{reqs[-1]['id']}/answer", headers=HEADERS,
+              json={"status": "Needs Product Validation", "response": "Our own words"})
+    past = {"id": "P1", "pair_id": 1, "customer": "A", "submitted_on": "", "product_version": "", "requirement": "x",
+            "status": "Compliant", "response": "Yes", "score": 0.99, "ratio": 0.99}
+    monkeypatch.setattr(service, "_past_match", lambda db, text: ("match", past))
+    db.expire_all()
+    out = service.match_again(db, db.get(RFPWorkspace, wid))
+    assert out["match"] >= 1
+    db.expire_all()
+    answers = {c.requirement_id: c.response for c in db.query(RFPComplianceResponse)}
+    assert answers[reqs[-1]["id"]] == "Our own words" and "Yes" in answers.values()
+    assert service.match_again(db, db.get(RFPWorkspace, wid))["checked"] == 0  # nothing left open
+
+    assert admin.put(f"{path}/mode", headers=HEADERS, json={"mode": "ai"}).json() == {"mode": "ai"}

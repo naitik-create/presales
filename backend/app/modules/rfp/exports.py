@@ -309,7 +309,7 @@ def report_docx(ws_name: str, runs: dict) -> bytes:
                               q.get("ref", ""), q.get("query", "")] for q in out.get("queries", [])])
             continue
         for k, v in out.items():
-            if k in ("source_ids", "citations", "bid_facts", "red_flags"):
+            if k in ("source_ids", "citations", "bid_facts", "red_flags", "method"):
                 continue
             label = k.replace("_", " ").capitalize()
             if isinstance(v, str) and v:

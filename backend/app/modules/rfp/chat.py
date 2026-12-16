@@ -10,11 +10,10 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ai import client as ai
 from app.ai import embeddings, retrieval
 from app.models.core import Job
 from app.models.rfp import RFPAgentRun, RFPComplianceResponse, RFPDocument, RFPRequirement, RFPWorkspace
-from app.modules.rfp import rfpchat, stages
+from app.modules.rfp import aimode, rfpchat, stages
 from app.modules.rfp.playbook import with_playbook
 from app.modules.rfp import workflow as W
 
@@ -141,8 +140,8 @@ def ask(db: Session, ws: RFPWorkspace, *, question: str, user_id: int, by: str, 
     user = (f"<rfp>\n{chr(10).join(parts) or '(no matching passages)'}\n</rfp>\n<working_outputs>\n{material}\n"
             f"</working_outputs>\n<knowledge>\n{retrieval.format_hits(hits)}\n</knowledge>\n<past_bids>\n"
             f"{past_txt or '(none)'}\n</past_bids>\n\nQuestion: {question}")
-    out = ai.call(db, "rfp_analysis", system=with_playbook(db, rfpchat.system_prompt()), user=user, schema=rfpchat.CHAT_SCHEMA,
-                  history=history, user_id=user_id, ref_type="rfp_workspace", ref_id=ws.id)
+    out = aimode.call(db, "rfp_analysis", system=with_playbook(db, rfpchat.system_prompt()), user=user, schema=rfpchat.CHAT_SCHEMA,
+                  history=history, user_id=user_id, ref_id=ws.id)
     numbers = dict(db.execute(select(RFPRequirement.number, RFPRequirement.id)
                               .where(RFPRequirement.workspace_id == ws.id, RFPRequirement.active.is_(True))).all())
     actions = rfpchat.check_actions(out["actions"], {n.upper(): i for n, i in numbers.items()}, params)

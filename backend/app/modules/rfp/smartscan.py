@@ -318,6 +318,7 @@ def scope_of(text: str, cat: str = "Technical") -> dict:
 
 # ---------- 3. compliance by matching past answers ----------
 MATCH_SCORE, MATCH_RATIO = 0.92, 0.88        # same requirement: take the past answer
+HINT_SCORE = 0.76                            # related only: named as a pointer, its answer is never used
 PROBABLE_SCORE, PROBABLE_RATIO = 0.84, 0.65  # similar: show the past answer, to be checked
 
 _STATUS = [
@@ -381,8 +382,12 @@ def answer_from_match(level: str, past: dict | None, scope: dict) -> dict:
                 "sources": src, "validation_remarks": f"Probable match ({pct}%) - past status '{past['status'] or '-'}'. "
                 "Check the wording, then set the status.", "origin": "submitted_rfp", "origin_detail": detail}
     note = "Scope unsure: is this ours? " if scope["scope"] == "unsure" else ""
+    hint = ""
+    if past and past["score"] >= HINT_SCORE:
+        hint = (f" Closest past requirement ({round(past['score'] * 100)}% similar, not the same), {past['customer']}: "
+                f"\"{' '.join(past['requirement'].split())[:300]}\" - answered: {(past['status'] or past['response'] or '-')[:120]}")
     return {"status": "Needs Product Validation", "response": "", "explanation": "", "evidence": "", "sources": [],
-            "validation_remarks": f"{note}Not found in past answers. Answer it, or select it and use 'Ask AI for selected'.",
+            "validation_remarks": f"{note}Not found in past answers. Answer it here, or in AI mode select it and use 'Ask AI for selected'.{hint}",
             "origin": "rule", "origin_detail": detail}
 
 
