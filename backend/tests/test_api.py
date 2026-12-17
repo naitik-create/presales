@@ -298,3 +298,51 @@ def test_no_ai_mode(admin, db, monkeypatch):
     assert service.match_again(db, db.get(RFPWorkspace, wid))["checked"] == 0  # nothing left open
 
     assert admin.put(f"{path}/mode", headers=HEADERS, json={"mode": "ai"}).json() == {"mode": "ai"}
+
+
+def test_delete_workspace(admin, client, db):
+    """Admins can delete an RFP (flag delete_workspaces); its rows and files go, other RFPs and submitted ones stay."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+
+    from app.core.storage import backend
+    from app.models.core import StoredFile
+    from app.models.rfp import RFPDocument, RFPRequirement, RFPWorkspace
+    from app.modules.rfp import playbook
+
+    def new(name):
+        wid = admin.post("/api/rfp/workspaces", headers=HEADERS, json={"name": name, "products": ["ServiceOps"]}).json()["id"]
+        admin.post(f"/api/rfp/workspaces/{wid}/documents", headers=HEADERS, data={"role": "rfp"},
+                   files={"files": (f"{name}.txt", b"The system shall log incidents.")})
+        return wid
+
+    gone, kept = new("one"), new("two")
+    db.add(RFPRequirement(workspace_id=gone, number="R001", text="The system shall log incidents.", source_ref="p.1"))
+    db.commit()
+    assert admin.get(f"/api/rfp/workspaces/{gone}").json()["can_delete"] is False
+    r = admin.delete(f"/api/rfp/workspaces/{gone}", headers=HEADERS)
+    assert r.status_code == 400 and "not switched on" in r.text  # flag off: as before
+
+    playbook.save_playbook(db, {"feature_flags": {"delete_workspaces": True}})
+    db.commit()
+    pw = make_user(admin, "mgr", ["Presales Manager"])  # approves bids, but is not an administrator
+    other = TestClient(client.app)
+    login(other, "mgr", pw)
+    assert other.get(f"/api/rfp/workspaces/{gone}").json()["can_delete"] is False
+    assert other.delete(f"/api/rfp/workspaces/{gone}", headers=HEADERS).status_code == 403
+
+    assert admin.get(f"/api/rfp/workspaces/{gone}").json()["can_delete"] is True
+    doc = db.scalar(select(RFPDocument).where(RFPDocument.workspace_id == gone))
+    file_id = doc.file_id
+    key = db.get(StoredFile, file_id).storage_key
+    assert backend().path(key).exists()
+    assert admin.delete(f"/api/rfp/workspaces/{gone}", headers=HEADERS).json() == {"deleted": gone, "files": 1}
+    db.expunge_all()
+    assert db.get(RFPWorkspace, gone) is None and db.get(StoredFile, file_id) is None and not backend().path(key).exists()
+    assert not db.scalars(select(RFPRequirement).where(RFPRequirement.workspace_id == gone)).all()
+    assert admin.get(f"/api/rfp/workspaces/{gone}").status_code == 404
+    assert admin.get(f"/api/rfp/workspaces/{kept}").json()["documents"]  # the other RFP is untouched
+
+    admin.post(f"/api/rfp/workspaces/{kept}/submit", headers=HEADERS)
+    r = admin.delete(f"/api/rfp/workspaces/{kept}", headers=HEADERS)
+    assert r.status_code == 400 and "submitted" in r.text.lower()

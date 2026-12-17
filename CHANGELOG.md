@@ -9,6 +9,8 @@ Each release is tagged in git as `vX.Y.Z`; the current version is in the `VERSIO
 - RFP Intelligence: **AI mode and No AI mode** for each RFP (flag `feature_flags.no_ai_mode`, off by default). In No AI
   mode the synopsis, key considerations, pre-bid queries, scope, compliance and BOQ are made by rules and past answers,
   with page references, and the server blocks every paid AI call for that RFP.
+- RFP Intelligence: **Delete RFP** for administrators (flag `feature_flags.delete_workspaces`, off by default). Removes
+  the RFP with its documents, answers and generated files after a warning; submitted RFPs are kept.
 - RFP Intelligence: **Match again from past RFPs** checks the open requirements against the latest past answers (no AI).
   Approved, matched and edited answers are left alone. Open requirements also name the closest past requirement.
 - RFP Intelligence: **Sizing and BOQ figures filled from the RFP text** (flag `feature_flags.boq_from_rfp`, off by

@@ -1,5 +1,6 @@
 "use client";
-import { CheckCheck, MessageSquare, Download, Play, RefreshCw, Sparkles } from "lucide-react";
+import { CheckCheck, MessageSquare, Download, Play, RefreshCw, Sparkles, Trash2 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { use, useState } from "react";
 import { Alert, Badge, Button, Card, Field, Input, Modal, PageHeader, Progress, Select, Spinner, StatusBadge, Table, Tabs, Textarea } from "@/components/ui";
 import { api, download, fmtDate, money } from "@/lib/api";
@@ -17,6 +18,7 @@ const AGENT_LABELS: Record<string, string> = {
 
 export default function WorkspacePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
+  const router = useRouter();
   const ws = useApi<any>(`/rfp/workspaces/${id}`);
   const [tab, setTab] = useState<string | null>(null);
   const [step, setStep] = useState<string | null>(null);
@@ -29,6 +31,10 @@ export default function WorkspacePage({ params }: { params: Promise<{ id: string
   const w = ws.data;
   const noAi = w.mode === "no_ai";
   const current = tab || (w.status !== "Uploaded" ? "workflow" : "documents");
+  const remove = async (x: any) => {
+    if (!confirm(`Delete "${x.name}" with its documents, requirements, answers and generated files? This cannot be undone.`)) return;
+    try { await api.del(`/rfp/workspaces/${x.id}`); router.push("/rfp"); } catch (e) { setMsg({ tone: "error", text: (e as Error).message }); }
+  };
   const run = async (fn: () => Promise<any>, ok: string) => {
     try { await fn(); setMsg({ tone: "success", text: ok }); ws.reload(); } catch (e) { setMsg({ tone: "error", text: (e as Error).message }); }
   };
@@ -37,7 +43,8 @@ export default function WorkspacePage({ params }: { params: Promise<{ id: string
       <PageHeader title={w.name} subtitle={<span className="flex flex-wrap items-center gap-2"><StatusBadge status={w.status} />
         {w.customer && <span>{w.customer}</span>}<span>Revision {w.revision}</span>{w.due_date && <span>Due {fmtDate(w.due_date)}</span>}
         <span>Estimated AI cost {money(w.estimated_cost)}</span></span>}
-        actions={w.status !== "Uploaded" && !noAi && <Button variant={chatOpen ? "secondary" : "primary"} onClick={() => setChatOpen(!chatOpen)}><MessageSquare size={16} /> Ask this RFP</Button>} />
+        actions={<>{w.status !== "Uploaded" && !noAi && <Button variant={chatOpen ? "secondary" : "primary"} onClick={() => setChatOpen(!chatOpen)}><MessageSquare size={16} /> Ask this RFP</Button>}
+          {w.can_delete && <Button variant="danger" disabled={!!running} onClick={() => remove(w)}><Trash2 size={16} /> Delete RFP</Button>}</>} />
       {w.mode_choice && <ModeSwitch w={w} busy={!!running} run={run} />}
       <RfpChat wid={id} open={chatOpen && !noAi} onClose={() => setChatOpen(false)} onChanged={() => { setVersion((v) => v + 1); ws.reload(); }} />
       {msg && <div className="mb-4"><Alert tone={msg.tone}>{msg.text}</Alert></div>}

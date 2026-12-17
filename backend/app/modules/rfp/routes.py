@@ -13,7 +13,7 @@ from app.core.audit import audit
 from app.core.deps import CurrentUser, require
 from app.core.jobs import JobContext, QueueFull, enqueue, handler
 from app.core.settings_store import get_setting
-from app.core.storage import read_file, save_file
+from app.core.storage import backend as storage, read_file, save_file
 from app.db import get_db, utcnow
 from app.exports.templates import fill, find_placeholders
 from app.models.core import CustomerContext, Job, StoredFile
@@ -89,6 +89,7 @@ def get_workspace(wid: int, cu: CurrentUser = Depends(require("rfp.view")), db: 
                              .where(RFPRequirement.workspace_id == wid, RFPRequirement.active.is_(True))
                              .group_by(RFPComplianceResponse.status)).all())
     return {**ws_out(db, ws, customer), "mode": aimode.get(db, wid), "mode_choice": aimode.available(db),
+            "can_delete": _deletable(db, cu, ws) == "",
             "documents": [{"id": d.id, "name": d.name, "role": d.role, "revision": d.revision, "status": d.status,
                            "used_ocr": d.used_ocr, "segments": len(d.extracted or []), "uploaded_at": d.uploaded_at} for d in docs],
             "status_counts": counts}
@@ -103,6 +104,48 @@ def update_workspace(wid: int, body: dict, cu: CurrentUser = Depends(require("rf
     audit(db, cu.user, "rfp.workspace_updated", "rfp_workspace", ws.id, **{k: str(v) for k, v in body.items()})
     db.commit()
     return {"ok": True}
+
+
+def _deletable(db: Session, cu: CurrentUser, ws: RFPWorkspace) -> str:
+    """Why this RFP cannot be deleted, or "" if it can. Admins only, behind feature_flags.delete_workspaces."""
+    if not playbook.flag(playbook.load_playbook(db), "delete_workspaces"):
+        return "Deleting RFPs is not switched on"
+    if not (cu.has("admin.settings") and cu.has("rfp.approve")):
+        return "Only an administrator can delete an RFP"
+    if ws.status == "Submitted" or db.scalar(select(SubmittedRFP.id).where(SubmittedRFP.workspace_id == ws.id)):
+        return "This RFP was submitted; its answers and files are in the Submitted RFP repository, so it is kept"
+    if db.scalar(select(Job.id).where(Job.ref_type == "rfp_workspace", Job.ref_id == ws.id, Job.status.in_(["Queued", "Processing"]))):
+        return "Wait for the running job to finish, then delete"
+    return ""
+
+
+@router.delete("/workspaces/{wid}")
+def delete_workspace(wid: int, cu: CurrentUser = Depends(require("rfp.approve")), db: Session = Depends(get_db)):
+    """Delete an RFP with its documents, requirements, answers, step versions, proposals and generated files.
+    Job and AI cost history are kept. Files still used elsewhere are kept."""
+    ws = _ws(db, wid)
+    why = _deletable(db, cu, ws)
+    if why:
+        raise HTTPException(403 if "administrator" in why else 400, why)
+    files = {*db.scalars(select(RFPDocument.file_id).where(RFPDocument.workspace_id == wid)),
+             *db.scalars(select(RFPProposal.file_id).where(RFPProposal.workspace_id == wid)),
+             *(r.output.get("file_id") for r in db.scalars(select(RFPAgentRun).where(RFPAgentRun.workspace_id == wid))
+               if isinstance(r.output, dict))} - {None}
+    audit(db, cu.user, "rfp.workspace_deleted", "rfp_workspace", wid, name=ws.name, files=len(files))
+    db.delete(ws)
+    db.flush()  # the database removes the rows that belong to the RFP (ON DELETE CASCADE)
+    used = {*db.scalars(select(RFPDocument.file_id)), *db.scalars(select(RFPProposal.file_id)), *db.scalars(select(RFPTemplate.file_id))}
+    keys = []
+    for f in db.scalars(select(StoredFile).where(StoredFile.id.in_(files - used))):
+        keys.append(f.storage_key)
+        db.delete(f)
+    db.commit()
+    for k in keys:
+        try:
+            storage().delete(k)
+        except OSError:
+            pass  # the row is gone; a file left on disk is harmless
+    return {"deleted": wid, "files": len(keys)}
 
 
 class ModeIn(BaseModel):
